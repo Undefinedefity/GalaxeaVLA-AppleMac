@@ -6,7 +6,9 @@
 
 ## 仿真演示
 
-**60 秒 · 1080p · 简体中文字幕** · 点击播放器的音量图标即可听到普通话解说。
+**60 秒 · 1080p · 简体中文字幕** · [仓库内的 MP4 原片（14.9 MB）](assets/videos/G05_Mac_Wide.mp4)
+
+点击播放器的音量图标即可听到普通话解说。
 
 https://github.com/user-attachments/assets/2dd7dfd9-5163-4ea2-a550-a52deed351a2
 

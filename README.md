@@ -6,7 +6,9 @@ Run **G0.5 inference and closed-loop LIBERO simulation on one Mac**. This fork a
 
 ## Simulation demo
 
-**60 seconds · 1080p · Simplified Chinese subtitles** · Unmute for Mandarin narration.
+**60 seconds · 1080p · Simplified Chinese subtitles** · [Original MP4 in this repository (14.9 MB)](assets/videos/G05_Mac_Wide.mp4)
+
+Unmute the player for Mandarin narration.
 
 https://github.com/user-attachments/assets/2dd7dfd9-5163-4ea2-a550-a52deed351a2
 
