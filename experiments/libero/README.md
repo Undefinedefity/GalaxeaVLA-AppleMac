@@ -2,7 +2,7 @@
 
 > Modified in GalaxeaVLA-AppleMac to document local evaluation on Apple Silicon.
 
-This directory contains the client-side code for LIBERO simulation evaluation and the local LIBERO path configuration. The one-command evaluation entry point is `scripts/run/eval_libero.sh`, which lives outside this directory.
+This directory contains the LIBERO evaluation client and its path configuration. Use the [macOS runner](../../scripts/run/eval_libero_macos.sh) for Apple Silicon or the [Linux runner](../../scripts/run/eval_libero.sh) for CUDA.
 
 ## Apple Silicon local closed loop
 
@@ -10,42 +10,52 @@ The macOS path is intentionally limited to local LIBERO simulation plus local MP
 inference. It does not install the CUDA-only training, RoboTwin, SAPIEN, or fused
 attention stack.
 
-Install Git and uv. For a fresh checkout, start with this fork. The tested
-[model bundle](https://huggingface.co/OpenGalaxea/G05/tree/e312be81e90c56a55bcb26b57429bd39a335b449)
-comes from OpenGalaxea/G05 revision `e312be8`.
+Follow the [quick start](../../README.md#quick-start) to clone this fork and download
+the 12 files from OpenGalaxea/G05 revision `e312be8`. Run the following commands
+from the repository root. If step 5 reports missing files, restore the listed paths
+and rerun setup.
+
+### Setup and rendering check
+
+Setup installs Python 3.10.16, syncs dependencies from `uv.lock`, verifies MPS and installs LIBERO commit `8f1084e` from `third_party/LIBERO` with `--no-deps`.
 
 ```bash
-git clone https://github.com/Undefinedefity/GalaxeaVLA-AppleMac.git
-cd GalaxeaVLA-AppleMac
+bash scripts/setup_macos_libero.sh
 ```
 
-Run the following commands from the repository root.
+To check rendering in isolation, run the optional smoke test below. It skips the policy, so `failure` in the preview filename is expected. Look for `LIBERO smoke passed` in the terminal.
 
 ```bash
-# Creates Python 3.10.16, syncs the Darwin lock, verifies MPS, and installs
-# official LIBERO commit 8f1084e with --no-deps under third_party/LIBERO.
-bash scripts/setup_macos_libero.sh
-
-# The setup pauses when weights are absent and prints every official direct URL.
-# After placing the files at the printed paths, rerun setup, then test MuJoCo alone.
-LIBERO_CONFIG_PATH=$(pwd)/experiments/libero \
+LIBERO_CONFIG_PATH="$PWD/experiments/libero" \
     .venv/bin/python experiments/libero/smoke_libero_macos.py
+```
 
-# Default acceptance: libero_goal task 0, one trial, one env, and 256x256 model inputs.
-# Each camera is rendered natively at 720x720 for a combined 1440x720, 60 FPS MP4.
+### Run one episode
+
+Choose one of these three alternatives. Each runs `libero_goal` task 0 with a single environment for one episode.
+
+```bash
 bash scripts/run/eval_libero_macos.sh
+```
 
-# Model input, native MuJoCo recording resolution, and encoded FPS are independent.
+For a live preview of the scene and wrist views sent to the model, use the following command. Press `q` or `Esc` to close the window while evaluation and recording continue.
+
+```bash
+bash scripts/run/eval_libero_macos.sh --live_view
+```
+
+To adjust model input size, per-camera rendering resolution and export frame rate independently, start with these defaults.
+
+```bash
 bash scripts/run/eval_libero_macos.sh \
     --resolution 256 \
     --video_resolution 720 \
-    --video_fps 60 \
-    --output_dir outputs/libero_hd
+    --video_fps 60
 ```
 
-To reproduce the three independent LIBERO-Goal tasks (turn on the stove, open the
-middle drawer, put the bowl on the stove), run the following from the repository
-root after setup. Each task uses five initial states and its own output directory.
+### Reproduce the three tasks
+
+This loop runs three independent LIBERO-Goal tasks in order. It turns on the stove (7), opens the middle drawer (0) and places the bowl on the stove (1). Each task uses its first five initial states and its own output directory.
 
 ```bash
 (
@@ -61,20 +71,15 @@ root after setup. Each task uses five initial states and its own output director
 )
 ```
 
-The runner binds the unchanged WebSocket protocol to `127.0.0.1`, forces the
-continuous flow-matching path and PyTorch SDPA/linear-attention backends, and keeps
-the simulator in a separate process. A completed episode is the acceptance signal;
-task success is recorded but is not required. Its timestamped output contains
-`server.log`, `client.log`, `summary.json`, and a non-empty video under `videos/`.
+### Logs, timings and recordings
 
-This is native high-resolution capture rather than an upscaled 256-pixel image.
-MuJoCo renders each camera at `--video_resolution`; the client separately area-resizes
-those frames to `--resolution` for inference. LIBERO captures unique simulation/control
-frames at 20 Hz. A 60 FPS export repeats each control frame about three times to preserve
-simulation time. Playback omits time spent waiting for policy responses. The burned-in
-overlay shows step, inference number, action-chunk progress, the latest WebSocket policy
-round-trip latency, and its effective Hz. Episode-average latency and effective Hz are
-also written to `summary.json`.
+The runner starts the policy server and simulator in separate processes connected over WebSocket on `127.0.0.1`. The policy uses continuous flow matching, PyTorch SDPA and native PyTorch linear attention.
+
+The default output directory is `outputs/libero_macos_<timestamp>/`. Setting `--output_dir` writes directly to the specified directory. Each run produces `server.log`, `client.log`, `summary.json` and MP4 recordings under `videos/`. Once evaluation completes, compare `total_successes` and `total_episodes` in `summary.json` to check success.
+
+MuJoCo renders each camera at `--video_resolution`. The client downsamples each view to `--resolution` for inference. The default recording combines both views at 1440 × 720. At 20 simulation steps per second, a 60 FPS recording repeats each control frame three times. Playback omits time spent waiting for the policy.
+
+The video overlay shows the step, inference count, progress through the action chunk, latest policy round trip and its equivalent frequency. The mean round trip in `summary.json` covers all requests across the task’s episodes.
 
 The policy server accepts `--device mps --precision fp16`. On MPS the model body is
 FP16, the policy's numerical-sensitivity whitelist is restored to FP32, and no outer
@@ -94,6 +99,8 @@ whole-model CPU inference.
 
 ## Prerequisites
 
+On macOS, the setup script above handles both steps. The manual installation below is for Linux.
+
 1. **Install LIBERO** (needed only for evaluation rollouts — training does not need the simulator).
    The `libero` package is not in `pyproject.toml` and is not a submodule, so `uv sync` does not
    install it. Install it with `--no-deps` so its pinned `requirements.txt` does not downgrade this
@@ -111,6 +118,8 @@ whole-model CPU inference.
    - The file contains local absolute paths and is gitignored. Edit it manually only if your LIBERO resources are not in the default location.
 
 ## Checkpoint Layout
+
+On macOS, keep the downloaded files in their original locations. [Preflight](../../scripts/macos_libero_preflight.py) links `action_tokenizer.pt` and `hf_processor/` inside `g05-libero/` to `../action_tokenizer.pt` and `../qwen3_5_2b_base_processor/` respectively. No manual copies or config edits are needed.
 
 LIBERO evaluation should use a self-contained checkpoint bundle with only the
 files required for evaluation:

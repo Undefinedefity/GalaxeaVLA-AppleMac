@@ -2,49 +2,56 @@
 
 > 本文由 GalaxeaVLA-AppleMac 修改，补充 Apple Silicon 的本地仿真评测步骤。
 
-本目录包含 LIBERO 仿真评估的 client 端代码与本机 LIBERO 路径配置。一键评估入口在 `scripts/run/eval_libero.sh`（不在本目录）。
+本目录包含 LIBERO 仿真评测客户端和路径配置。Apple Silicon 使用 [macOS 评测脚本](../../scripts/run/eval_libero_macos.sh)，CUDA 环境使用 [Linux 评测脚本](../../scripts/run/eval_libero.sh)。
 
 ## Apple Silicon 本地闭环
 
 macOS 路径仅覆盖本地 LIBERO 仿真与本地 MPS 推理，不安装 CUDA 专用训练、
 RoboTwin、SAPIEN 或 fused-attention 栈。
 
-请先安装 Git 和 uv。首次下载请使用下方仓库，实测使用的[权重与处理器](https://huggingface.co/OpenGalaxea/G05/tree/e312be81e90c56a55bcb26b57429bd39a335b449)来自 OpenGalaxea/G05 的 `e312be8` 版本。
+请先按[快速开始](../../README_zh.md#快速开始)克隆本仓库，下载 OpenGalaxea/G05 版本 `e312be8` 的 12 个文件。以下命令在仓库根目录执行。如果安装停在第 5 步并提示缺少文件，请按提示补齐文件后重跑安装脚本。
+
+### 安装和渲染检查
+
+安装脚本会准备 Python 3.10.16，按 `uv.lock` 同步依赖，验证 MPS，再用 `--no-deps` 安装 `third_party/LIBERO` 中的指定版本 `8f1084e`。
 
 ```bash
-git clone https://github.com/Undefinedefity/GalaxeaVLA-AppleMac.git
-cd GalaxeaVLA-AppleMac
+bash scripts/setup_macos_libero.sh
 ```
 
-以下命令在仓库根目录执行。
+如果想先单独检查渲染，可以运行下方命令。这一步不加载模型，预览文件名中会有 `failure`。终端显示 `LIBERO smoke passed` 即通过。
 
 ```bash
-# 创建 Python 3.10.16、同步 Darwin 锁文件、验证 MPS，并以 --no-deps
-# 把官方 LIBERO 8f1084e 安装到 third_party/LIBERO。
-bash scripts/setup_macos_libero.sh
-
-# 缺少权重时 setup 会暂停并打印每个官方直链。按输出路径放好文件、
-# 重新运行 setup 后，先单独验证 MuJoCo。
-LIBERO_CONFIG_PATH=$(pwd)/experiments/libero \
+LIBERO_CONFIG_PATH="$PWD/experiments/libero" \
     .venv/bin/python experiments/libero/smoke_libero_macos.py
+```
 
-# 默认验收：libero_goal、task 0、1 个 trial、1 个 env；模型双相机输入 256x256。
-# 录像默认每路相机真实渲染 720x720，合成 1440x720、60 FPS MP4。
+### 单回合评测
+
+以下三种方式任选一种。默认运行 `libero_goal` 的任务 0，单环境、单回合。
+
+```bash
 bash scripts/run/eval_libero_macos.sh
+```
 
-# 实时查看模型实际收到的 agentview 与腕部相机画面。
-# q 或 Esc 只关闭窗口，episode 会继续执行并保存视频。
+如需查看模型收到的场景和腕部图像，开启实时预览。按 `q` 或 `Esc` 只关闭窗口，评测和录像会继续。
+
+```bash
 bash scripts/run/eval_libero_macos.sh --live_view
+```
 
-# 可单独调整模型输入、MuJoCo 录像渲染分辨率和导出帧率。
+也可以分别设置模型输入分辨率、单路相机渲染分辨率和导出帧率。下面展示的是默认值。
+
+```bash
 bash scripts/run/eval_libero_macos.sh \
     --resolution 256 \
     --video_resolution 720 \
-    --video_fps 60 \
-    --output_dir outputs/libero_hd
+    --video_fps 60
 ```
 
-完成安装和权重检查后，在仓库根目录运行以下命令，可依次复跑 LIBERO-Goal 的开炉灶（7）、拉开中间抽屉（0）和把碗放到炉灶上（1）。每项独立评测前 5 个初始状态，分目录保存录像和结果。
+### 复跑三个任务
+
+下面按顺序运行 LIBERO-Goal 的开炉灶（7）、拉开中间抽屉（0）和把碗放到炉灶上（1）。每项独立评测前 5 个初始状态，分目录保存录像和结果。
 
 ```bash
 (
@@ -60,17 +67,15 @@ bash scripts/run/eval_libero_macos.sh \
 )
 ```
 
-runner 使用现有 WebSocket 协议并只绑定 `127.0.0.1`，强制连续
-flow-matching、PyTorch SDPA 与纯 PyTorch linear-attention；模型服务和仿真仍是
-独立进程。完整跑完 episode 即通过，任务是否成功只记录。带时间戳的输出目录包含
-`server.log`、`client.log`、`summary.json` 和 `videos/` 下的非空视频。
+### 日志、计时与录像
 
-录像不是把 256 像素画面后期放大：MuJoCo 按 `--video_resolution` 为每路相机直接
-渲染，client 再用 area resize 生成独立的 `--resolution` 模型输入。LIBERO 的
-仿真/控制采样率为 20 Hz；`--video_fps 60` 会把每个真实控制帧沿时间轴重复约 3 次，
-按仿真时间播放，省去等待推理的时间。视频顶部会烧录 step、推理序号、
-action chunk 进度、最近一次 WebSocket 策略往返耗时及其等效 Hz；`summary.json` 同时
-记录整集的平均策略往返耗时和等效频率。
+模型服务与仿真在两个进程中运行，通过绑定在 `127.0.0.1` 的 WebSocket 通信。模型使用连续流匹配、PyTorch SDPA 与纯 PyTorch 线性注意力。
+
+默认输出目录为 `outputs/libero_macos_<时间戳>/`。如果指定了 `--output_dir`，结果写入指定目录。每个目录包含 `server.log`、`client.log`、`summary.json` 和 `videos/` 下的 MP4。评测正常结束时，查看 `summary.json` 中的 `total_successes` 和 `total_episodes` 判断成功回合数。
+
+MuJoCo 按 `--video_resolution` 渲染两路图像，客户端将每路图像缩放到 `--resolution` 供模型使用。默认录像为 1440 × 720。仿真控制频率为 20 Hz，导出 60 FPS 时每个控制帧重复 3 次，按仿真时间播放，省去等待推理的时间。
+
+视频顶部显示控制步、推理序号、动作段进度、最近一次策略请求的往返耗时和等效频率。`summary.json` 中的平均往返耗时按该任务全部回合的请求计算。
 
 policy server 现在支持 `--device mps --precision fp16`。MPS 下模型主体为 FP16，
 数值敏感白名单恢复为 FP32，且不启用外层 MPS autocast。
@@ -98,13 +103,22 @@ sudo powermetrics --samplers gpu_power --show-process-gpu --sample-rate 1000
 
 ## 前置条件
 
-1. **安装 LIBERO**：见仓库根 `README.md`「安装 Libero 仿真支持」一节（`cd ../LIBERO && uv pip install -e .`）。
+macOS 的安装脚本已处理以下两步。Linux 用户可按以下说明手动安装。
+
+1. **安装 LIBERO**。在仓库根目录执行以下命令，保留当前环境中已锁定的依赖版本。
+
+   ```bash
+   git clone https://github.com/Lifelong-Robot-Learning/LIBERO.git ../LIBERO
+   uv pip install -e ../LIBERO --no-deps
+   ```
 2. **路径配置 `config.yaml`**：LIBERO 包首次 import 时若找不到配置会交互式询问路径（后台运行会直接 `EOFError` 卡死）。本仓库的处理方式：
    - 评估前设置 `LIBERO_CONFIG_PATH=$(pwd)/experiments/libero`，见下方命令；
    - `libero_eval_utils.py` 的 `ensure_libero_config()` 在评估启动时自动从已安装的 LIBERO 包推导各资源路径并生成 `config.yaml`，无需手工创建；
    - 该文件含本机绝对路径，已 gitignore。如 LIBERO 资源放在非默认位置，可手工编辑此文件。
 
 ## Checkpoint 组织结构
+
+macOS 用户请保留下载时的目录结构。[预检脚本](../../scripts/macos_libero_preflight.py)会在 `g05-libero/` 内创建 `action_tokenizer.pt` 和 `hf_processor/` 两个软链接，分别指向 `../action_tokenizer.pt` 和 `../qwen3_5_2b_base_processor/`，无需手动复制文件或修改配置。
 
 LIBERO 评测推荐使用自包含 checkpoint bundle，并只保留评测必需文件：
 
