@@ -1,3 +1,4 @@
+# Modified in GalaxeaVLA-AppleMac for Apple Silicon LIBERO evaluation.
 [build-system]
 requires = ["setuptools"]
 build-backend = "setuptools.build_meta"
@@ -53,12 +54,12 @@ dependencies = [
     "plotly==6.2.0",
     "pandas==2.2.3",
     "scipy==1.15.3",
-    "sharedarray==3.2.4",
+    "sharedarray==3.2.4; sys_platform != 'darwin'",
     "zarr==2.18.3",
     # torch
     "ema-pytorch==0.7.7",
-    "deepspeed==0.15.4",
-    "nvidia-ml-py",
+    "deepspeed==0.15.4; sys_platform != 'darwin'",
+    "nvidia-ml-py; sys_platform != 'darwin'",
     "timm==0.9.10",
     "pytorch_kinematics_ms==0.7.3",
     "torch==2.7.1",
@@ -69,13 +70,13 @@ dependencies = [
     "torchcodec==0.4.0",
     "vit-pytorch==1.9.1",
     # GalaxeaManipSim
-    "coacd==1.0.5",
+    "coacd==1.0.5; sys_platform != 'darwin'",
     "gymnasium==0.29.1",
     "gym==0.22.0",
-    "mplib==0.2.1",
-    "open3d==0.18.0",
+    "mplib==0.2.1; sys_platform != 'darwin'",
+    "open3d==0.18.0; sys_platform != 'darwin'",
     "seaborn==0.13.2",
-    "sapien==2.2.2",
+    "sapien==2.2.2; sys_platform != 'darwin'",
     "transforms3d==0.4.1",
     "trimesh==4.7.3",
     "tyro==0.9.28",
@@ -96,6 +97,7 @@ dependencies = [
     "toml==0.10.2",
     "wandb==0.23.1",
     "websockets==16.0",
+    "msgpack==1.1.1",
     # utils
     "gdown==5.2.0",
     "yapf==0.40.2",
@@ -103,7 +105,7 @@ dependencies = [
     "plyfile==1.0.3",
     # libero
     "easydict==1.9",
-    "robomimic==0.2.0",
+    "robomimic==0.2.0; sys_platform != 'darwin'",
     "thop==0.1.1-2209072238",
     "robosuite==1.4.0",
     "mujoco==3.3.2",
@@ -127,13 +129,13 @@ dependencies = [
     "pydantic==2.12.5",
     "pydantic-core==2.41.5",
     "validators==0.35.0",
-    "bitsandbytes>=0.49.1",
+    "bitsandbytes>=0.49.1; sys_platform != 'darwin'",
     "vector-quantize-pytorch==1.27.6",
     # Fused Linear Cross Entropy: avoids materializing [N, V] logits and saves about 15GB peak VRAM.
     # Required by ar_helper.cal_ce_loss for large-vocabulary cases such as V=257k PaliGemma.
-    "liger-kernel>=0.5.0,<0.7",
-    "flash-linear-attention>=0.2.0",
-    "flash-attn-4>=4.0.0b15",
+    "liger-kernel>=0.5.0,<0.7; sys_platform != 'darwin'",
+    "flash-linear-attention>=0.2.0; sys_platform != 'darwin'",
+    "flash-attn-4>=4.0.0b15; sys_platform != 'darwin'",
 ]
 
 [project.optional-dependencies]
@@ -166,19 +168,42 @@ exclude = ["cache"]
 [tool.uv.pip]
 index-strategy = "unsafe-best-match"
 
+[tool.uv]
+# SwanLab declares pynvml unconditionally, even though NVML is NVIDIA-only.
+# Restrict the transitive pair as well as this project's direct dependency.
+override-dependencies = [
+  "pynvml; sys_platform != 'darwin'",
+  "nvidia-ml-py; sys_platform != 'darwin'",
+]
+
 [tool.uv.sources]
 torch = [
-  { index = "pytorch-cu128", marker = "sys_platform != 'darwin'"},
+  { index = "pytorch-cu128", marker = "sys_platform != 'darwin'" },
+  { index = "pypi", marker = "sys_platform == 'darwin' and platform_machine == 'arm64'" },
+]
+torchvision = [
+  { index = "pytorch-cu128", marker = "sys_platform != 'darwin'" },
+  { index = "pypi", marker = "sys_platform == 'darwin' and platform_machine == 'arm64'" },
+]
+torchaudio = [
+  { index = "pytorch-cu128", marker = "sys_platform != 'darwin'" },
+  { index = "pypi", marker = "sys_platform == 'darwin' and platform_machine == 'arm64'" },
+]
+torchcodec = [
+  { index = "pytorch-cu128", marker = "sys_platform != 'darwin'" },
+  { index = "pypi", marker = "sys_platform == 'darwin' and platform_machine == 'arm64'" },
 ]
 
 # Override this index through UV_DEFAULT_INDEX when a mirror is required.
 [[tool.uv.index]]
+name = "pypi"
 url = "https://pypi.org/simple"
 default = true
 
 [[tool.uv.index]]
 name = "pytorch-cu128"
 url = "https://download.pytorch.org/whl/cu128"
+explicit = true
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

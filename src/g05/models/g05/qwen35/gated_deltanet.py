@@ -1,3 +1,4 @@
+# Modified in GalaxeaVLA-AppleMac for Apple Silicon LIBERO evaluation.
 """
 Qwen3.5 GatedDeltaNet — linear attention with gated delta rule.
 
@@ -354,6 +355,14 @@ class Qwen3_5GatedDeltaNet(nn.Module):
         self.in_proj_b = nn.Linear(self.hidden_size, self.num_v_heads, bias=False)
         self.in_proj_a = nn.Linear(self.hidden_size, self.num_v_heads, bias=False)
 
+    def _cast_for_conv1d(self, mixed_qkv: torch.Tensor) -> torch.Tensor:
+        """Match the depthwise convolution dtype without relying on autocast."""
+        return mixed_qkv.to(dtype=self.conv1d.weight.dtype)
+
+    def _cast_for_output_projection(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        """Match the output projection dtype after the FP32 gated RMS norm."""
+        return hidden_states.to(dtype=self.out_proj.weight.dtype)
+
     def forward(
         self,
         hidden_states: torch.Tensor,
@@ -381,6 +390,10 @@ class Qwen3_5GatedDeltaNet(nn.Module):
 
         mixed_qkv = self.in_proj_qkv(hidden_states)
         mixed_qkv = mixed_qkv.transpose(1, 2)
+        # CUDA autocast normally performs this conversion implicitly. MPS runs
+        # without an outer autocast context, and Conv1d requires its input and
+        # weight to have exactly the same dtype.
+        mixed_qkv = self._cast_for_conv1d(mixed_qkv)
 
         z = self.in_proj_z(hidden_states)
         z = z.reshape(batch_size, seq_len, -1, self.head_v_dim)
@@ -489,5 +502,8 @@ class Qwen3_5GatedDeltaNet(nn.Module):
             core_attn_out = self.norm(core_attn_out.float(), z.float())
         core_attn_out = core_attn_out.reshape(batch_size, seq_len, -1)
 
-        output = self.out_proj(core_attn_out)
+        # The gated RMS norm is intentionally evaluated in FP32. Cast back at
+        # the following FP16 projection boundary for MPS (and keep CUDA/CPU
+        # unchanged when the projection itself is FP32).
+        output = self.out_proj(self._cast_for_output_projection(core_attn_out))
         return output

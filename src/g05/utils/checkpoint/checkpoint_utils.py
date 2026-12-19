@@ -1,6 +1,8 @@
+# Modified in GalaxeaVLA-AppleMac for Apple Silicon LIBERO evaluation.
 import torch
 import logging
 import itertools
+import gc
 from contextlib import contextmanager
 from typing import Optional, List, Dict, Any, Tuple
 from g05.utils.logging.log_box import log_box
@@ -567,6 +569,7 @@ def load_model_from_checkpoint(
     extra_prefixes=None,
     load_config=None,
     use_meta_device: bool = False,
+    param_dtype: torch.dtype | None = None,
     eval_mode: bool = True,
     return_full_checkpoint: bool = False,
 ):
@@ -574,10 +577,10 @@ def load_model_from_checkpoint(
 
     Compared with the old three-step path (instantiate -> torch.load ->
     load_state_dict_safely -> .cuda()), this function provides:
-    - use_meta_device=True (default): use accelerate.init_empty_weights to skip random
-      initialization, then combine mmap=True and map_location=device to load weights
-      directly onto the target device and avoid a CPU staging buffer. It also nulls
-      pretrained_model_path to skip unnecessary HF safetensors I/O.
+    - use_meta_device=True: use accelerate.init_empty_weights to skip random
+      initialization. CUDA can load mmap-backed tensors directly onto the target;
+      MPS deliberately stages them on CPU so the checkpoint mapping can be released
+      before the model is moved into unified GPU memory.
     - use_meta_device=False: fall back to legacy behavior with full backward compatibility.
 
     Args:
@@ -588,6 +591,7 @@ def load_model_from_checkpoint(
         extra_prefixes: forwarded to load_state_dict_safely, default ["normalizer."]
         load_config: forwarded to load_state_dict_safely
         use_meta_device: True enables the fast path; False falls back to legacy behavior
+        param_dtype: optional dtype assigned to meta parameters before checkpoint loading
         eval_mode: True (default) calls model.eval() before returning; finetune passes False
         return_full_checkpoint: True also returns the full checkpoint dict for optimizer state
 
@@ -617,13 +621,19 @@ def load_model_from_checkpoint(
 
         with _init_empty_weights_safe() as deferred_loads:
             model = instantiate(model_arch_cfg)
+        if param_dtype is not None:
+            # Dtype-only conversion is valid for meta tensors and controls the dtype
+            # selected by load_state_dict_safely(assign=True).
+            model = model.to(dtype=param_dtype)
     else:
         deferred_loads = []
         model = instantiate(model_arch_cfg)
 
+    target_device = torch.device(device)
+    checkpoint_device = "cpu" if target_device.type == "mps" else device
     full_ckpt = torch.load(
         ckpt_path,
-        map_location=device if use_meta_device else "cpu",
+        map_location=checkpoint_device if use_meta_device else "cpu",
         mmap=True,
         weights_only=False,
     )
@@ -658,6 +668,11 @@ def load_model_from_checkpoint(
             if has_meta:
                 module.load_state_dict(sd, strict=strict, assign=True, **kwargs)
 
+    if param_dtype is not None:
+        # Deferred independent checkpoints can carry a different floating dtype.
+        # Normalize the model body before applying the policy's fp32 whitelist.
+        model = model.to(dtype=param_dtype)
+
     # Fail fast: remaining meta parameters mean the checkpoint lacks weights for new
     # modules. Continuing to .to(device) will crash with NotImplementedError: Cannot
     # copy out of meta tensor, and warnings are easy to miss.
@@ -687,6 +702,15 @@ def load_model_from_checkpoint(
             f"  3. OR pass use_meta_device=False to fall back to default init for "
             f"missing keys (slower load, larger CPU peak)"
         )
+
+    # Drop the mmap-backed checkpoint before allocating the MPS model. Keeping both
+    # alive needlessly consumes unified memory and is a common 32 GB failure mode.
+    if not return_full_checkpoint:
+        del state_dict
+        del full_ckpt
+        gc.collect()
+        if target_device.type == "mps" and hasattr(torch, "mps"):
+            torch.mps.empty_cache()
 
     # Buffers with persistent=False, such as siglip position_ids, are not in the
     # state_dict. model.to(device) moves them to the target device; it is a no-op for

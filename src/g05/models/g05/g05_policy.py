@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: LicenseRef-G0.5-Community-1.0
 # Copyright (c) 2026 Galaxea
+# Modified in GalaxeaVLA-AppleMac for Apple Silicon LIBERO evaluation.
 
 """
 G05Policy: policy wrapper for G05Model.
@@ -26,6 +27,7 @@ import torch.nn as nn
 from omegaconf import DictConfig, OmegaConf
 
 from g05.models.base_policy import BasePolicy
+from g05.utils.common.device import synchronize_device
 
 from g05.utils.training.action_accuracy import ActionAccuracyEvaluator
 from g05.utils.common.import_utils import get_obj_from_str
@@ -101,9 +103,8 @@ def _model_log(fh, msg_fn):
     fh.flush()
 
 
-def _sync_if_cuda_available() -> None:
-    if torch.cuda.is_available():
-        torch.cuda.synchronize()
+def _sync_inference_device(device: torch.device) -> None:
+    synchronize_device(device)
 
 
 class G05Policy(BasePolicy):
@@ -891,7 +892,7 @@ class G05Policy(BasePolicy):
 
         # FM action (continuous)
         if self.continuous_action:
-            _sync_if_cuda_available()
+            _sync_inference_device(self.device)
             t_fm0 = time.monotonic()
             results["action"] = self.model.inference_fm(
                 attention_mask=state.attention_mask,
@@ -901,12 +902,12 @@ class G05Policy(BasePolicy):
                 position_ids_override=state.position_ids,
                 embodiment_types=[s.get("embodiment") for s in samples],
             )
-            _sync_if_cuda_available()
+            _sync_inference_device(self.device)
             timing["fm_action_ms"] = (time.monotonic() - t_fm0) * 1000.0
 
         # AR action (discrete)
         if self.discrete_action:
-            _sync_if_cuda_available()
+            _sync_inference_device(self.device)
             t_ar0 = time.monotonic()
             ar_out = self.model.inference_ar(
                 state.last_hidden,
@@ -917,7 +918,7 @@ class G05Policy(BasePolicy):
                 stop_token_ids=self._get_action_stop_token_ids(),
                 max_new_tokens=self._get_action_generation_max_new_tokens(),
             )
-            _sync_if_cuda_available()
+            _sync_inference_device(self.device)
             timing["ar_decode_ms"] = (time.monotonic() - t_ar0) * 1000.0
             # Sync state: in the non-BAR path, past_key_values is appended in place.
             # attention_mask / position_ids must grow together, otherwise the final
@@ -950,7 +951,7 @@ class G05Policy(BasePolicy):
                     input_parts_meta_list = [fallback_meta] * len(samples)
                 else:
                     input_parts_meta_list = None
-            _sync_if_cuda_available()
+            _sync_inference_device(self.device)
             t_decode0 = time.monotonic()
             decoded_actions, decoded_tokens, _, absent_keys_per_sample = self.processor.decode_ar(
                 gen_list,
@@ -962,7 +963,7 @@ class G05Policy(BasePolicy):
                 embodiments=[s.get("embodiment") for s in samples],
                 input_parts_meta_list=input_parts_meta_list,
             )
-            _sync_if_cuda_available()
+            _sync_inference_device(self.device)
             timing["decode_ar_total_ms"] = (time.monotonic() - t_decode0) * 1000.0
             decode_timing = getattr(self.processor, "_last_decode_ar_timing", None)
             if isinstance(decode_timing, dict):
@@ -1015,13 +1016,13 @@ class G05Policy(BasePolicy):
         action_gt = kwargs.pop("actions", None)
         results = {}
         timing: Dict[str, float] = {}
-        _sync_if_cuda_available()
+        _sync_inference_device(self.device)
         t_total0 = time.monotonic()
 
         # Stage 1: Prefill
         t0 = time.monotonic()
         state = self.prefill(samples, pixel_values)
-        _sync_if_cuda_available()
+        _sync_inference_device(self.device)
         timing["prefill_ms"] = (time.monotonic() - t0) * 1000.0
 
         # Stage 2: optional CoT generation (AR -> EOV stop).
@@ -1033,7 +1034,7 @@ class G05Policy(BasePolicy):
                 stop_token_ids=[eov_id] if eov_id is not None else None,
                 trim_token_ids=self._get_trim_token_ids(include_eov=True),
             )
-            _sync_if_cuda_available()
+            _sync_inference_device(self.device)
             timing["cot_generate_text_ms"] = (time.monotonic() - t0) * 1000.0
             results["cot_text"] = state.generated_texts
             results["generated_ids"] = state.generated_ids
@@ -1048,7 +1049,7 @@ class G05Policy(BasePolicy):
                 action_dim_is_pad=action_dim_is_pad,
                 action_gt=action_gt,
             )
-            _sync_if_cuda_available()
+            _sync_inference_device(self.device)
             timing["generate_action_total_ms"] = (time.monotonic() - t0) * 1000.0
             action_timing = action_results.pop("_timing", {})
             if isinstance(action_timing, dict):
@@ -1060,7 +1061,7 @@ class G05Policy(BasePolicy):
                 "No action prediction method: check discrete_action/continuous_action config flags"
             )
 
-        _sync_if_cuda_available()
+        _sync_inference_device(self.device)
         timing["forward_inference_total_ms"] = (time.monotonic() - t_total0) * 1000.0
         results["_timing"] = timing
         return results

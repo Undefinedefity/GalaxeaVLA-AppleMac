@@ -7,6 +7,9 @@
 
 [English](README.md) | 简体中文
 
+> **Apple Silicon 适配版** · 本仓库基于 [GalaxeaVLA](https://github.com/OpenGalaxea/GalaxeaVLA/tree/89f2322b4ad016e192437adc1a2c253b05bab246) 修改，支持在 Mac 上通过 PyTorch MPS 运行 G0.5 推理和 LIBERO 闭环仿真。
+> 参见 [macOS 安装及三项任务复跑步骤](experiments/libero/README_zh.md#apple-silicon-本地闭环)。G0.5 适用 [G0.5 社区许可协议](LICENSE-G0.5)。
+
 <div align="left">
   <img src="assets/r1_mascot.jpeg" alt="mascot" style="height: 160px; margin-right: 0px;">
   <img src="assets/g05_logo.png" alt="logo" style="height: 160px;">
@@ -131,8 +134,8 @@
 - 视频数据集和评测需要 `ffmpeg`
 
 ```bash
-git clone https://github.com/OpenGalaxea/GalaxeaVLA
-cd GalaxeaVLA
+git clone https://github.com/Undefinedefity/GalaxeaVLA-AppleMac.git
+cd GalaxeaVLA-AppleMac
 
 # 运行环境
 uv sync --index-strategy unsafe-best-match
@@ -315,6 +318,20 @@ git clone git@github.com:OpenGalaxea/droid-franka-client.git
 
 LIBERO 评测同样使用服务端/客户端设置。这个命令会在后台启动批处理策略服务端，为每个 LIBERO suite 启动一个并行客户端，并在评测结束后停止服务端。
 
+Apple Silicon 请使用专用的本地 MPS 路径。它会安装固定版本的 LIBERO
+`8f1084e`，先做无模型 offscreen rendering smoke，并默认完整运行一次
+256x256 的 `libero_goal` task 0：
+
+```bash
+bash scripts/setup_macos_libero.sh
+# 按 setup 打印的官方直链下载文件后，再运行一次 setup。
+LIBERO_CONFIG_PATH=$(pwd)/experiments/libero \
+    .venv/bin/python experiments/libero/smoke_libero_macos.py
+bash scripts/run/eval_libero_macos.sh
+```
+
+Linux 批量评测使用以下命令。
+
 ```bash
 bash scripts/run/eval_libero.sh checkpoints/g05-libero/model.pt \
     --num_trials 50 \
@@ -439,7 +456,7 @@ python tools/resolve_config.py r1pro --key data.embodiment_datasets.galaxea_r1pr
 python -c "import torch, g05; print(torch.__version__); print(g05.__file__)"
 ```
 
-测试按运行依赖区分。合成数据/单元测试不需要真实机器人数据；serving、pretrained-policy 和 dataset 相关测试需要 CUDA、已下载的 checkpoint 或本地 LeRobot 数据集。LIBERO 批量评测还依赖 Linux `ss` 命令，因为 [scripts/run/eval_libero.sh](scripts/run/eval_libero.sh) 会用它等待 policy server 端口就绪。
+测试按运行依赖区分。合成数据/单元测试不需要真实机器人数据；serving、pretrained-policy 和 dataset 相关测试需要 CUDA、已下载的 checkpoint 或本地 LeRobot 数据集。Linux 批量 runner 使用 `ss`；macOS 专用 runner 使用 Python socket 探测，不依赖 Linux 网络工具。
 
 ## 致谢
 

@@ -1,3 +1,4 @@
+# Modified in GalaxeaVLA-AppleMac for Apple Silicon LIBERO evaluation.
 from __future__ import annotations
 
 from contextlib import nullcontext
@@ -42,6 +43,13 @@ class FakePolicy:
         return batch
 
 
+class FakeNaNPolicy(FakePolicy):
+    def predict_action(self, batch: dict) -> dict:
+        batch = super().predict_action(batch)
+        batch["action"][0, 0, 0] = float("nan")
+        return batch
+
+
 def _make_obs(idx: int, tokens: list[int]) -> dict:
     return {
         "idx": idx,
@@ -63,7 +71,7 @@ def patch_cuda_path(monkeypatch):
 def test_infer_matches_sequential_for_variable_lengths():
     policy = FakePolicy()
     processor = FakeProcessor()
-    inferencer = PolicyInferencer(policy, processor)
+    inferencer = PolicyInferencer(policy, processor, device="cpu")
     obs_dicts = [
         _make_obs(0, [1, 2, 3]),
         _make_obs(1, [4, 5, 6, 7, 8]),
@@ -76,3 +84,10 @@ def test_infer_matches_sequential_for_variable_lengths():
     assert len(batched) == len(sequential)
     for batch_action, single_action in zip(batched, sequential):
         assert torch.equal(batch_action["arm"], single_action["arm"])
+
+
+def test_infer_rejects_non_finite_actions():
+    inferencer = PolicyInferencer(FakeNaNPolicy(), FakeProcessor(), device="cpu")
+
+    with pytest.raises(ValueError, match="NaN/Inf"):
+        inferencer.infer_one(_make_obs(0, [1, 2, 3]))

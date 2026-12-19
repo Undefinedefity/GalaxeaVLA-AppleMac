@@ -1,3 +1,4 @@
+# Modified in GalaxeaVLA-AppleMac for Apple Silicon LIBERO evaluation.
 from __future__ import annotations
 
 import multiprocessing as mp
@@ -17,14 +18,30 @@ class LiberoAsyncVectorEnv:
         dummy_env_fn=None,
         daemon: bool = True,
     ):
+        self.num_envs = len(env_fns)
+        self.closed = False
+        self._serial_env = None
+        self.is_serial = sys.platform == "darwin" and self.num_envs == 1
+
+        # On macOS, forking after MuJoCo / the offscreen rendering stack has
+        # initialized can terminate the interpreter with SIGTRAP before Python
+        # gets a chance to report an exception.  The Apple Silicon acceptance
+        # path intentionally uses one environment, so avoid multiprocessing
+        # entirely in that case.  Linux and actual multi-environment runs keep
+        # the existing forkserver implementation.
+        if self.is_serial:
+            self.parent_pipes = []
+            self.processes = []
+            self.error_queue = None
+            self._serial_env = env_fns[0]()
+            return
+
         try:
             mp.set_start_method("forkserver")
         except RuntimeError:
             pass
 
         ctx = mp.get_context("forkserver")
-        self.num_envs = len(env_fns)
-        self.closed = False
 
         if dummy_env_fn is None:
             dummy_env_fn = env_fns[0]
@@ -50,11 +67,19 @@ class LiberoAsyncVectorEnv:
             child_pipe.close()
 
     def reset(self, **kwargs) -> list:
+        if self._serial_env is not None:
+            return [self._serial_env.reset(**kwargs)]
         for pipe in self.parent_pipes:
             pipe.send(("reset", kwargs))
         return list(self._recv_all())
 
     def step(self, actions) -> tuple[list, np.ndarray, np.ndarray, list]:
+        if self._serial_env is not None:
+            obs, reward, done, info = self._serial_env.step(actions[0])
+            info = dict(info) if info else {}
+            if done:
+                info["_done"] = True
+            return [obs], np.array([reward]), np.array([done], dtype=np.bool_), [info]
         for pipe, action in zip(self.parent_pipes, actions):
             pipe.send(("step", action))
         results = self._recv_all()
@@ -67,6 +92,10 @@ class LiberoAsyncVectorEnv:
         )
 
     def step_selective(self, active_mask: list[bool], actions: list) -> tuple:
+        if self._serial_env is not None:
+            if not active_mask[0]:
+                return [None], np.array([0.0]), np.array([False], dtype=np.bool_), [{}]
+            return self.step(actions)
         for i in range(self.num_envs):
             if active_mask[i]:
                 self.parent_pipes[i].send(("step", actions[i]))
@@ -98,11 +127,19 @@ class LiberoAsyncVectorEnv:
         )
 
     def set_init_state_each(self, states: list) -> list:
+        if self._serial_env is not None:
+            self._serial_env.reset()
+            return [self._serial_env.set_init_state(states[0])]
         for pipe, state in zip(self.parent_pipes, states):
             pipe.send(("set_init_state", state))
         return list(self._recv_all())
 
     def set_init_state_single(self, idx: int, state) -> Any:
+        if self._serial_env is not None:
+            if idx != 0:
+                raise IndexError(f"serial LIBERO env index must be 0, got {idx}")
+            self._serial_env.reset()
+            return self._serial_env.set_init_state(state)
         self.parent_pipes[idx].send(("set_init_state", state))
         result, _success = self.parent_pipes[idx].recv()
         return result
@@ -111,6 +148,10 @@ class LiberoAsyncVectorEnv:
         if self.closed:
             return
         self.closed = True
+        if self._serial_env is not None:
+            self._serial_env.close()
+            self._serial_env = None
+            return
         for pipe in self.parent_pipes:
             if pipe is not None and not pipe.closed:
                 pipe.send(("close", None))

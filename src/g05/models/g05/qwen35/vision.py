@@ -1,3 +1,4 @@
+# Modified in GalaxeaVLA-AppleMac for Apple Silicon LIBERO evaluation.
 """
 Qwen3.5 Vision Model — complete ViT with Conv3D patch embedding, 2D RoPE,
 learnable absolute position embedding, and PatchMerger projector.
@@ -116,6 +117,7 @@ class Qwen3_5VisionMLP(nn.Module):
         self.act_fn = nn.GELU(approximate="tanh")
 
     def forward(self, hidden_state):
+        hidden_state = hidden_state.to(dtype=self.linear_fc1.weight.dtype)
         return self.linear_fc2(self.act_fn(self.linear_fc1(hidden_state)))
 
 
@@ -191,6 +193,7 @@ class Qwen3_5VisionAttention(nn.Module):
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """Project hidden_states → Q, K, V. Returns each [seq, H, hd]."""
         seq_len = hidden_states.shape[0]
+        hidden_states = hidden_states.to(dtype=self.qkv.weight.dtype)
         return (
             self.qkv(hidden_states)
             .reshape(seq_len, 3, self.num_heads, self.head_dim)

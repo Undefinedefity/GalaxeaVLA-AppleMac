@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: LicenseRef-G0.5-Community-1.0
 # Copyright (c) 2026 Galaxea
+# Modified in GalaxeaVLA-AppleMac for Apple Silicon LIBERO evaluation.
 
 """PolicyInferencer — reusable batched inference for G05 policies."""
 
@@ -10,18 +11,22 @@ import logging
 import time
 from typing import Any
 
+import numpy as np
 import torch
 
 from g05.data_processor.processor.mixture_processor import MixtureProcessor
+from g05.utils.common.device import (
+    coerce_supported_dtype,
+    device_memory_bytes,
+    format_memory,
+    process_memory_bytes,
+    resolve_runtime_device,
+    synchronize_device,
+)
 from g05.utils.data.data_utils import collate_fn_pad_sequences, custom_collate_fn
 from g05.utils.common.pytorch_utils import dict_apply
 
 logger = logging.getLogger(__name__)
-
-
-def _sync_if_cuda_available() -> None:
-    if torch.cuda.is_available():
-        torch.cuda.synchronize()
 
 
 @dataclasses.dataclass(slots=True)
@@ -49,10 +54,12 @@ def resolve_processor(processor, data):
 class PolicyInferencer:
     """Unified inference wrapper: obs_dicts in → action dicts out."""
 
-    def __init__(self, policy, processor, device: str = "cuda"):
+    def __init__(self, policy, processor, device: str = "cuda", precision: str = "auto"):
         self.policy = policy
         self.processor = processor
-        self.device = device
+        self.runtime = resolve_runtime_device(device, precision)
+        self.device = self.runtime.device
+        self._logged_first_inference = False
 
     # ──────── Public API ────────
 
@@ -69,25 +76,26 @@ class PolicyInferencer:
         if not obs_dicts:
             return [], {"preprocess_ms": 0.0, "infer_ms": 0.0, "postprocess_ms": 0.0}
 
-        _sync_if_cuda_available()
+        synchronize_device(self.device)
         t0 = time.monotonic()
         prepared = [self._prepare(obs_dict) for obs_dict in obs_dicts]
         padding_input_id = prepared[0].sub_processor.pad_token_id
         batch = self._collate([p.sample for p in prepared], padding_input_id=padding_input_id)
-        _sync_if_cuda_available()
+        synchronize_device(self.device)
         t1 = time.monotonic()
         batch = self.forward_batch(batch)
-        _sync_if_cuda_available()
+        synchronize_device(self.device)
         t2 = time.monotonic()
         model_timing = batch.pop("_timing", {})
         cot_texts = batch.get("cot_text")
         results = []
         for i, p in enumerate(prepared):
             action = self._postprocess_single(batch, index=i, sub_processor=p.sub_processor)
+            self._ensure_finite_action(action)
             if cot_texts is not None:
                 action["_cot_text"] = cot_texts[i]
             results.append(action)
-        _sync_if_cuda_available()
+        synchronize_device(self.device)
         t3 = time.monotonic()
         timing = {
             "preprocess_ms": (t1 - t0) * 1000.0,
@@ -96,6 +104,17 @@ class PolicyInferencer:
         }
         if isinstance(model_timing, dict):
             timing.update(model_timing)
+        if not self._logged_first_inference:
+            logger.info(
+                "First inference completed: total=%.1fms, device=%s, precision=%s, "
+                "device_memory=(%s), process_memory=(%s)",
+                (t3 - t0) * 1000.0,
+                self.device,
+                self.runtime.precision,
+                format_memory(device_memory_bytes(self.device)),
+                format_memory(process_memory_bytes()),
+            )
+            self._logged_first_inference = True
         return results, timing
 
     def infer_one(self, obs_dict: dict) -> dict:
@@ -104,11 +123,35 @@ class PolicyInferencer:
 
     def forward_batch(self, batch: dict) -> dict:
         """Core: to device → predict_action → to cpu."""
-        batch = dict_apply(batch, lambda x: x.to(self.device) if isinstance(x, torch.Tensor) else x)
-        with torch.no_grad(), torch.autocast("cuda", dtype=torch.bfloat16):
+        batch = dict_apply(
+            batch,
+            lambda x: coerce_supported_dtype(x, self.device).to(self.device)
+            if isinstance(x, torch.Tensor)
+            else x,
+        )
+        with torch.no_grad(), self.runtime.autocast():
             batch = self.policy.predict_action(batch)
         batch = dict_apply(batch, lambda x: x.cpu() if isinstance(x, torch.Tensor) else x)
+        self._ensure_finite_action(batch.get("action"))
         return batch
+
+    @staticmethod
+    def _ensure_finite_action(value: Any, path: str = "action") -> None:
+        if isinstance(value, torch.Tensor):
+            if value.is_floating_point() and not bool(torch.isfinite(value).all()):
+                raise ValueError(f"Policy returned NaN/Inf values at {path}")
+            return
+        if isinstance(value, np.ndarray):
+            if np.issubdtype(value.dtype, np.floating) and not bool(np.isfinite(value).all()):
+                raise ValueError(f"Policy returned NaN/Inf values at {path}")
+            return
+        if isinstance(value, dict):
+            for key, item in value.items():
+                PolicyInferencer._ensure_finite_action(item, f"{path}.{key}")
+            return
+        if isinstance(value, (list, tuple)):
+            for index, item in enumerate(value):
+                PolicyInferencer._ensure_finite_action(item, f"{path}[{index}]")
 
     # ──────── Private helpers ────────
 

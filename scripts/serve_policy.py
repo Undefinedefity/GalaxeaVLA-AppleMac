@@ -1,3 +1,4 @@
+# Modified in GalaxeaVLA-AppleMac for Apple Silicon LIBERO evaluation.
 """WebSocket policy server with training-inference-consistent action prediction.
 
 Reuses the model/processor loading path from eval_open_loop.py to keep training
@@ -23,6 +24,7 @@ import argparse
 import asyncio
 import functools
 import logging
+import os
 import time
 
 from g05.utils.websocket import packb, unpackb
@@ -43,6 +45,14 @@ register_default_resolvers()
 from g05.utils.checkpoint.checkpoint_utils import load_model_from_checkpoint
 from g05.utils.data.normalizer import load_dataset_stats_from_json
 from g05.utils.common.pytorch_utils import dict_apply
+from g05.utils.common.device import (
+    PRECISION_CHOICES,
+    device_memory_bytes,
+    format_memory,
+    parameter_dtype_distribution,
+    process_memory_bytes,
+    resolve_runtime_device,
+)
 from g05.data_processor.processor.mixture_processor import MixtureProcessor
 
 from g05.utils.data.processor_utils import build_processors
@@ -86,8 +96,12 @@ def _resolve_stats_path(cfg) -> Path:
 # ──────── setup: model + processor initialization ────────
 
 
-def setup(cfg, device: str = "cuda"):
+def setup(cfg, device: str = "cuda", precision: str = "auto"):
     """Load policy and processor, aligned with eval_open_loop.py:362-413."""
+    if torch.device(device).type == "mps":
+        os.environ.setdefault("PYTORCH_ENABLE_MPS_FALLBACK", "1")
+    runtime = resolve_runtime_device(device, precision)
+
     # --- Model loading: meta-device acceleration, skip HF safetensors I/O,
     #     and replay deferred ActionCodecV2 loads. ---
     model = load_model_from_checkpoint(
@@ -95,17 +109,33 @@ def setup(cfg, device: str = "cuda"):
         cfg.ckpt_path,
         device=device,
         extra_prefixes=["normalizer."],
+        use_meta_device=runtime.device.type == "mps",
+        param_dtype=runtime.model_dtype if runtime.device.type == "mps" else None,
         eval_mode=False,  # Defer until after bf16 conversion and fp32_params.
     )
 
-    if cfg.model.get("model_weights_to_bf16", True):
+    if runtime.device.type == "cuda" and precision == "auto" and cfg.model.get(
+        "model_weights_to_bf16", True
+    ):
         model = model.to(torch.bfloat16)
+    elif runtime.device.type != "mps" and runtime.model_dtype is not None:
+        model = model.to(runtime.model_dtype)
 
     model.apply_fp32_params()
 
     policy = model.eval()
     if hasattr(policy, "action_tokenizer"):
         policy.action_tokenizer.to(device)
+
+    logger.info(
+        "Runtime policy: device=%s, precision=%s, parameter_dtypes=%s, "
+        "device_memory=(%s), process_memory=(%s)",
+        runtime.device,
+        runtime.precision,
+        parameter_dtype_distribution(policy),
+        format_memory(device_memory_bytes(runtime.device)),
+        format_memory(process_memory_bytes()),
+    )
 
     # --- torch.compile, aligned with finetune.py:359-361. ---
     if cfg.model.get("use_torch_compile", False):
@@ -445,10 +475,11 @@ async def serve(
     port: int,
     *,
     device: str = "cuda",
+    precision: str = "auto",
     action_steps: int = 16,
 ):
     """Start the WebSocket server."""
-    inferencer = PolicyInferencer(policy, processor, device=device)
+    inferencer = PolicyInferencer(policy, processor, device=device, precision=precision)
     bound_handler = functools.partial(
         handler_fn,
         inferencer=inferencer,
@@ -477,7 +508,15 @@ def main():
     parser.add_argument("--ckpt_path", required=True, help="Path to checkpoint file")
     parser.add_argument("--host", default="0.0.0.0")
     parser.add_argument("--port", type=int, default=8765)
-    parser.add_argument("--device", default="cuda", help="CUDA device for model inference")
+    parser.add_argument(
+        "--device", default="cuda", help="Inference device (for example cuda, cuda:0, mps, cpu)"
+    )
+    parser.add_argument(
+        "--precision",
+        choices=PRECISION_CHOICES,
+        default="auto",
+        help="Inference precision (auto: CUDA bf16, MPS fp16, CPU fp32)",
+    )
     parser.add_argument(
         "--action_steps",
         type=int,
@@ -510,8 +549,8 @@ def main():
 
     print_banner(subtitle="Policy Server")
 
-    policy, processor = setup(cfg, device=args.device)
-    logger.info("Model and processor loaded on %s.", args.device)
+    policy, processor = setup(cfg, device=args.device, precision=args.precision)
+    logger.info("Model and processor loaded on %s (%s).", args.device, args.precision)
 
     asyncio.run(
         serve(
@@ -521,6 +560,7 @@ def main():
             args.host,
             args.port,
             device=args.device,
+            precision=args.precision,
             action_steps=args.action_steps,
         )
     )

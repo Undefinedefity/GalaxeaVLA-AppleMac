@@ -1,3 +1,4 @@
+# Modified in GalaxeaVLA-AppleMac for Apple Silicon LIBERO evaluation.
 # Byte-compiled / optimized / DLL files
 __pycache__/
 *.py[cod]
@@ -169,6 +170,7 @@ cython_debug/
 outputs/
 tmp/
 checkpoints/
+third_party/
 /data
 /experiments/libero/config.yaml
 /60/

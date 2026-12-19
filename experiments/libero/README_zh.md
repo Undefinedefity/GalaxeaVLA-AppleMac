@@ -1,6 +1,90 @@
 # LIBERO 评估
 
+> 本文由 GalaxeaVLA-AppleMac 修改，补充 Apple Silicon 的本地仿真评测步骤。
+
 本目录包含 LIBERO 仿真评估的 client 端代码与本机 LIBERO 路径配置。一键评估入口在 `scripts/run/eval_libero.sh`（不在本目录）。
+
+## Apple Silicon 本地闭环
+
+macOS 路径仅覆盖本地 LIBERO 仿真与本地 MPS 推理，不安装 CUDA 专用训练、
+RoboTwin、SAPIEN 或 fused-attention 栈。
+
+请先安装 Git 和 uv。首次下载请使用下方仓库，实测使用的[权重与处理器](https://huggingface.co/OpenGalaxea/G05/tree/e312be81e90c56a55bcb26b57429bd39a335b449)来自 OpenGalaxea/G05 的 `e312be8` 版本。
+
+```bash
+git clone https://github.com/Undefinedefity/GalaxeaVLA-AppleMac.git
+cd GalaxeaVLA-AppleMac
+```
+
+以下命令在仓库根目录执行。
+
+```bash
+# 创建 Python 3.10.16、同步 Darwin 锁文件、验证 MPS，并以 --no-deps
+# 把官方 LIBERO 8f1084e 安装到 third_party/LIBERO。
+bash scripts/setup_macos_libero.sh
+
+# 缺少权重时 setup 会暂停并打印每个官方直链。按输出路径放好文件、
+# 重新运行 setup 后，先单独验证 MuJoCo。
+LIBERO_CONFIG_PATH=$(pwd)/experiments/libero \
+    .venv/bin/python experiments/libero/smoke_libero_macos.py
+
+# 默认验收：libero_goal、task 0、1 个 trial、1 个 env；模型双相机输入 256x256。
+# 录像默认每路相机真实渲染 720x720，合成 1440x720、60 FPS MP4。
+bash scripts/run/eval_libero_macos.sh
+
+# 实时查看模型实际收到的 agentview 与腕部相机画面。
+# q 或 Esc 只关闭窗口，episode 会继续执行并保存视频。
+bash scripts/run/eval_libero_macos.sh --live_view
+
+# 可单独调整模型输入、MuJoCo 录像渲染分辨率和导出帧率。
+bash scripts/run/eval_libero_macos.sh \
+    --resolution 256 \
+    --video_resolution 720 \
+    --video_fps 60 \
+    --output_dir outputs/libero_hd
+```
+
+完成安装和权重检查后，在仓库根目录运行以下命令，可依次复跑 LIBERO-Goal 的开炉灶（7）、拉开中间抽屉（0）和把碗放到炉灶上（1）。每项独立评测前 5 个初始状态，分目录保存录像和结果。
+
+```bash
+(
+    set -e
+    mkdir -p outputs
+    out=$(mktemp -d outputs/libero_goal.XXXXXX)
+    for task in 7 0 1; do
+        bash scripts/run/eval_libero_macos.sh --suite libero_goal \
+            --task_id "$task" --num_trials 5 --port 14357 \
+            --output_dir "$out/goal_$task"
+    done
+    printf 'Results in %s\n' "$out"
+)
+```
+
+runner 使用现有 WebSocket 协议并只绑定 `127.0.0.1`，强制连续
+flow-matching、PyTorch SDPA 与纯 PyTorch linear-attention；模型服务和仿真仍是
+独立进程。完整跑完 episode 即通过，任务是否成功只记录。带时间戳的输出目录包含
+`server.log`、`client.log`、`summary.json` 和 `videos/` 下的非空视频。
+
+录像不是把 256 像素画面后期放大：MuJoCo 按 `--video_resolution` 为每路相机直接
+渲染，client 再用 area resize 生成独立的 `--resolution` 模型输入。LIBERO 的
+仿真/控制采样率为 20 Hz；`--video_fps 60` 会把每个真实控制帧沿时间轴重复约 3 次，
+按仿真时间播放，省去等待推理的时间。视频顶部会烧录 step、推理序号、
+action chunk 进度、最近一次 WebSocket 策略往返耗时及其等效 Hz；`summary.json` 同时
+记录整集的平均策略往返耗时和等效频率。
+
+policy server 现在支持 `--device mps --precision fp16`。MPS 下模型主体为 FP16，
+数值敏感白名单恢复为 FP32，且不启用外层 MPS autocast。
+`PYTORCH_ENABLE_MPS_FALLBACK=1` 只允许单个不支持算子回退；MPS 不可用或整体失败时
+不会静默切换成全 CPU 推理。
+
+每次模型重算后，`server.log` 会记录 `device_memory`（MPS allocated/driver）和
+`process_memory`（RSS/USS/peak RSS）。Apple Silicon 使用统一内存，因此这些值的
+地址页可能重叠，不能简单相加。GPU 利用率可在运行期间从活动监视器的“窗口 → GPU
+历史记录”查看，或另开终端运行：
+
+```bash
+sudo powermetrics --samplers gpu_power --show-process-gpu --sample-rate 1000
+```
 
 ## 目录内容
 
@@ -9,6 +93,7 @@
 | `eval_libero_parallel.py` | 单 suite 评估 client：并行 env rollout，通过 WebSocket 调用 policy server |
 | `libero_eval_utils.py` | LIBERO 工具：obs/action 转换、gripper 命令状态机、env 构建、视频保存 |
 | `libero_vector_env.py` | `LiberoAsyncVectorEnv`，多进程并行 env 封装 |
+| `smoke_libero_macos.py` | 无模型的 20 步双相机 MuJoCo/offscreen smoke 与预览视频 |
 | `config.yaml` | 本机 LIBERO 资源路径（**gitignored**，首次运行自动生成，见下） |
 
 ## 前置条件
@@ -114,7 +199,9 @@ uv run python experiments/libero/eval_libero_parallel.py \
     --output_dir outputs/my_eval/libero_goal
 ```
 
-client 还支持 `--task_id`（只跑单个 task）、`--seed`、`--env_resolution` 等，见 `eval_libero_parallel.py` 末尾的 argparse 定义。
+client 还支持 `--task_id`（只跑单个 task）、`--seed`、`--env_resolution`
+（每路录像渲染）、`--model_resolution`（推理前缩放）和 `--video_fps` 等，见
+`eval_libero_parallel.py` 末尾的 argparse 定义。
 
 各 suite 的单 episode 最大步数硬编码在 `libero_eval_utils.py` 的 `get_max_steps()`：spatial 220 / object 280 / goal 300 / 10 520 / 90 400。
 

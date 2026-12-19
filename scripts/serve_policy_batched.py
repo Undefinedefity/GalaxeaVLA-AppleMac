@@ -1,3 +1,4 @@
+# Modified in GalaxeaVLA-AppleMac for Apple Silicon LIBERO evaluation.
 # ruff: noqa: E402
 """WebSocket policy server with dynamic batch inference.
 
@@ -51,6 +52,12 @@ from g05.utils.checkpoint.ckpt_utils import (
 )
 from g05.utils.eval.eval_utils import filter_embodiment
 from g05.utils.common.pytorch_utils import dict_apply
+from g05.utils.common.device import (
+    PRECISION_CHOICES,
+    device_memory_bytes,
+    format_memory,
+    process_memory_bytes,
+)
 from g05.utils.websocket import packb, unpackb
 
 from scripts.serve_policy import (
@@ -108,8 +115,12 @@ class DynamicBatcher:
         max_wait_ms: float = 1000.0,
         max_queue_size: int = 256,
         device: str = "cuda",
+        precision: str = "auto",
     ):
-        self.inferencer = PolicyInferencer(policy, processor, device=device)
+        self.inferencer = PolicyInferencer(
+            policy, processor, device=device, precision=precision
+        )
+        self.device = self.inferencer.device
         self.processor = processor
         self.max_batch_size = max(1, int(max_batch_size))
         self.max_wait_s = max(0.0, float(max_wait_ms) / 1000.0)
@@ -239,6 +250,11 @@ class DynamicBatcher:
         )
         timing_str = ", ".join(f"{k}={v:.1f}" for k, v in sorted(timing.items()))
         logger.info("Batch timing breakdown: %s", timing_str)
+        logger.info(
+            "Batch resources: device_memory=(%s), process_memory=(%s)",
+            format_memory(device_memory_bytes(self.device)),
+            format_memory(process_memory_bytes()),
+        )
         return outcomes
 
 
@@ -576,6 +592,7 @@ async def serve(
     port: int,
     *,
     device: str = "cuda",
+    precision: str = "auto",
     action_steps: int = 16,
     max_batch_size: int = 5,
     max_wait_ms: float = 1000.0,
@@ -590,6 +607,7 @@ async def serve(
         max_wait_ms=max_wait_ms,
         max_queue_size=max_queue_size,
         device=device,
+        precision=precision,
     )
     batcher.start()
 
@@ -637,7 +655,15 @@ def main():
     )
     parser.add_argument("--host", default="0.0.0.0")
     parser.add_argument("--port", type=int, default=8765)
-    parser.add_argument("--device", default="cuda", help="CUDA device for model inference")
+    parser.add_argument(
+        "--device", default="cuda", help="Inference device (for example cuda, cuda:0, mps, cpu)"
+    )
+    parser.add_argument(
+        "--precision",
+        choices=PRECISION_CHOICES,
+        default="auto",
+        help="Inference precision (auto: CUDA bf16, MPS fp16, CPU fp32)",
+    )
     parser.add_argument(
         "--action_steps",
         type=int,
@@ -694,8 +720,8 @@ def main():
 
     setup_logging(log_level=logging.INFO, is_main_process=True)
 
-    policy, processor = setup(cfg, device=args.device)
-    logger.info("Model and processor loaded on %s.", args.device)
+    policy, processor = setup(cfg, device=args.device, precision=args.precision)
+    logger.info("Model and processor loaded on %s (%s).", args.device, args.precision)
 
     asyncio.run(
         serve(
@@ -704,6 +730,7 @@ def main():
             args.host,
             args.port,
             device=args.device,
+            precision=args.precision,
             action_steps=args.action_steps,
             max_batch_size=args.max_batch_size,
             max_wait_ms=args.max_wait_ms,

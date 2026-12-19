@@ -1,3 +1,4 @@
+# Modified in GalaxeaVLA-AppleMac for Apple Silicon LIBERO evaluation.
 """
 MixtureQwen35 — Complete Qwen3.5 LLM module for g05 architecture.
 
@@ -39,6 +40,15 @@ from ..model.utils import repeat_kv, AttentionModuleProxy, eager_attention_forwa
 from ..model.modules import AdaptiveRMSNorm, SinusoidalPosEmbPi0
 
 logger = logging.getLogger(__name__)
+
+
+def _cast_attention_mask_for_query(
+    attention_mask: Optional[torch.Tensor], query_states: torch.Tensor
+) -> Optional[torch.Tensor]:
+    """Keep additive attention masks compatible with strict MPS SDPA typing."""
+    if attention_mask is None or not torch.is_floating_point(attention_mask):
+        return attention_mask
+    return attention_mask.to(dtype=query_states.dtype)
 
 
 def _load_all_safetensors(path: str) -> dict:
@@ -297,6 +307,12 @@ class MixtureDecoderLayerQwen35(nn.Module):
                 layer_attention_mask = attention_mask
                 _branch = "full"
 
+            # CUDA autocast aligns the additive mask with Q/K/V implicitly.
+            # MPSGraph requires the add operands to have exactly the same dtype.
+            layer_attention_mask = _cast_attention_mask_for_query(
+                layer_attention_mask, query_states
+            )
+
             # Attention
             attention_interface = ALL_ATTENTION_FUNCTIONS.get(
                 attn_implementation, eager_attention_forward
@@ -464,6 +480,19 @@ class MixtureQwen35(nn.Module):
                 return layer.self_attn.head_dim
         raise RuntimeError("No full_attention layer found")
 
+    @property
+    def backbone_dtype(self) -> torch.dtype:
+        """Dtype used by the main attention/DeltaNet projections."""
+        first_layer = self.layers[0]
+        if hasattr(first_layer, "linear_attn"):
+            return first_layer.linear_attn.in_proj_qkv.weight.dtype
+        if hasattr(first_layer, "self_attn"):
+            return first_layer.self_attn.q_proj.weight.dtype
+        raise RuntimeError("Qwen3.5 layer has no attention projection")
+
+    def _cast_inputs_to_backbone(self, inputs_embeds: torch.Tensor) -> torch.Tensor:
+        return inputs_embeds.to(dtype=self.backbone_dtype)
+
     # --- FLOPs estimation ---
 
     def estimate_flops(self, query_len: int, kv_len: int = None) -> int:
@@ -567,7 +596,11 @@ class MixtureQwen35(nn.Module):
             hidden_states, or (hidden_states, kv_cache) if return_kv_cache
         """
 
-        hidden_states = inputs_embeds
+        # FP32 vision/proprio/action projectors intentionally retain sensitive
+        # arithmetic in float32.  MPS doesn't provide CUDA-style autocast at the
+        # following FP16 attention/DeltaNet boundary, so make that boundary
+        # explicit for both the VLM and action-expert instances.
+        hidden_states = self._cast_inputs_to_backbone(inputs_embeds)
 
         # Find first full_attention layer for RoPE
         full_attn_layer_idx = next(

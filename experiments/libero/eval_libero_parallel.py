@@ -1,9 +1,11 @@
+# Modified in GalaxeaVLA-AppleMac for Apple Silicon LIBERO evaluation.
 from __future__ import annotations
 
 import argparse
 import asyncio
 import json
 import logging
+import sys
 import time
 from pathlib import Path
 from typing import Any
@@ -19,9 +21,11 @@ from g05.utils.config.config_resolvers import register_default_resolvers
 from g05.utils.eval.eval_utils import filter_embodiment
 
 from experiments.libero.libero_eval_utils import (
+    LIBERO_CONTROL_FPS,
     LIBERO_DUMMY_ACTION,
     LIBERO_ENV_RESOLUTION as DEFAULT_ENV_RESOLUTION,
     LiberoGripperCommandState,
+    LiberoLiveViewer,
     action_dict_gripper_scalar,
     extract_libero_images,
     single_action_to_libero_action,
@@ -29,6 +33,7 @@ from experiments.libero.libero_eval_utils import (
     ensure_libero_config,
     ensure_libero_import,
     get_max_steps,
+    load_libero_init_states,
     save_rollout_video,
 )
 from experiments.libero.libero_vector_env import LiberoAsyncVectorEnv
@@ -37,6 +42,14 @@ from scripts.utils.policy_ws_client import MultiPolicyWSClient
 register_default_resolvers()
 
 logger = logging.getLogger(__name__)
+
+
+async def _call_vec_env(vec_env: LiberoAsyncVectorEnv, method_name: str, *args):
+    """Keep Darwin's serial MuJoCo context on the event-loop main thread."""
+    method = getattr(vec_env, method_name)
+    if vec_env.is_serial:
+        return method(*args)
+    return await asyncio.to_thread(method, *args)
 
 
 def _json_default(obj: Any):
@@ -116,6 +129,9 @@ async def run_parallel_task(
     embodiment_type: str | None,
     save_videos: bool = False,
     output_dir: Path = Path("outputs/libero_parallel_eval"),
+    live_viewer: LiberoLiveViewer | None = None,
+    model_resolution: int | None = None,
+    video_fps: float = LIBERO_CONTROL_FPS,
 ) -> dict[str, Any]:
     """Run parallel evaluation.
 
@@ -130,6 +146,7 @@ async def run_parallel_task(
     """
     trial_successes: dict[int, bool] = {}
     trial_infer_calls: dict[int, int] = {}
+    trial_inference_ms: dict[int, list[float]] = {}
     trial_replay_images: dict[int, list] = {}
     completed = 0
     next_trial_idx = 0
@@ -138,7 +155,20 @@ async def run_parallel_task(
     env_step_count: list[int] = [0] * num_parallel
     env_action_step: list[int] = [0] * num_parallel
     env_infer_calls: list[int] = [0] * num_parallel
+    env_last_inference_ms: list[float | None] = [None] * num_parallel
+    env_inference_ms: list[list[float]] = [[] for _ in range(num_parallel)]
     env_replay: list[list] = [[] for _ in range(num_parallel)]
+
+    def append_replay_frame(env_idx: int) -> None:
+        frame: dict[str, Any] = extract_libero_images(per_env_obs[env_idx])
+        frame["telemetry"] = {
+            "step": env_action_step[env_idx],
+            "inference_ms": env_last_inference_ms[env_idx],
+            "inference_call": env_infer_calls[env_idx],
+            "action_chunk_step": client.chunk_steps[env_idx],
+            "action_chunk_size": client.action_steps,
+        }
+        env_replay[env_idx].append(frame)
 
     def finish_episode(env_idx: int, success: bool):
         nonlocal next_trial_idx, completed
@@ -147,12 +177,15 @@ async def run_parallel_task(
             return None
         trial_successes[tid] = success
         trial_infer_calls[tid] = env_infer_calls[env_idx]
+        trial_inference_ms[tid] = list(env_inference_ms[env_idx])
         if save_videos:
             trial_replay_images[tid] = list(env_replay[env_idx])
         completed += 1
         env_step_count[env_idx] = 0
         env_action_step[env_idx] = 0
         env_infer_calls[env_idx] = 0
+        env_last_inference_ms[env_idx] = None
+        env_inference_ms[env_idx] = []
         env_replay[env_idx] = []
         client.clear_chunk(env_idx)
         if next_trial_idx < num_trials:
@@ -171,6 +204,8 @@ async def run_parallel_task(
         env_step_count[env_idx] = 0
         env_action_step[env_idx] = 0
         env_infer_calls[env_idx] = 0
+        env_last_inference_ms[env_idx] = None
+        env_inference_ms[env_idx] = []
         env_replay[env_idx] = []
         return trial_id, initial_states[state_idx]
 
@@ -179,10 +214,12 @@ async def run_parallel_task(
         _, state = assign_trial(i)
         init_states.append(state)
 
-    await asyncio.to_thread(vec_env.reset)
-    obs_batch = await asyncio.to_thread(vec_env.set_init_state_each, init_states)
+    await _call_vec_env(vec_env, "reset")
+    obs_batch = await _call_vec_env(vec_env, "set_init_state_each", init_states)
     per_env_obs: list[dict | None] = list(obs_batch)
     gripper_states = [LiberoGripperCommandState.from_obs(obs) for obs in per_env_obs]
+    if live_viewer is not None and per_env_obs[0] is not None:
+        live_viewer.show(per_env_obs[0], task_description, env_step_count[0])
 
     await client.reset_all()
 
@@ -203,8 +240,8 @@ async def run_parallel_task(
                 await client.reset_connection(i)
                 new_state = finish_episode(i, False)
                 if new_state is not None:
-                    per_env_obs[i] = await asyncio.to_thread(
-                        vec_env.set_init_state_single, i, new_state
+                    per_env_obs[i] = await _call_vec_env(
+                        vec_env, "set_init_state_single", i, new_state
                     )
                     gripper_states[i].reset_from_obs(per_env_obs[i])
 
@@ -227,9 +264,11 @@ async def run_parallel_task(
                         env_trial_id[i],
                         LIBERO_DUMMY_ACTION[-1],
                     )
-            obs_batch, _, _, infos = await asyncio.to_thread(
-                vec_env.step_selective, active_mask, actions
+            obs_batch, _, _, infos = await _call_vec_env(
+                vec_env, "step_selective", active_mask, actions
             )
+            if live_viewer is not None and obs_batch[0] is not None:
+                live_viewer.show(obs_batch[0], task_description, env_step_count[0] + 1)
             for i in active_envs:
                 if obs_batch[i] is not None:
                     per_env_obs[i] = obs_batch[i]
@@ -240,8 +279,8 @@ async def run_parallel_task(
                     client.clear_chunk(i)
                     new_state = finish_episode(i, True)
                     if new_state is not None:
-                        per_env_obs[i] = await asyncio.to_thread(
-                            vec_env.set_init_state_single, i, new_state
+                        per_env_obs[i] = await _call_vec_env(
+                            vec_env, "set_init_state_single", i, new_state
                         )
                         gripper_states[i].reset_from_obs(per_env_obs[i])
             continue
@@ -297,16 +336,17 @@ async def run_parallel_task(
             if not any(active_mask):
                 break
 
-            obs_batch, _, _, infos = await asyncio.to_thread(
-                vec_env.step_selective, active_mask, actions
+            obs_batch, _, _, infos = await _call_vec_env(
+                vec_env, "step_selective", active_mask, actions
             )
+            if live_viewer is not None and obs_batch[0] is not None:
+                live_viewer.show(obs_batch[0], task_description, env_step_count[0] + 1)
 
             for i in range(num_parallel):
                 if not active_mask[i]:
                     continue
                 if save_videos and env_step_count[i] >= num_steps_wait:
-                    images_hwc = extract_libero_images(per_env_obs[i])
-                    env_replay[i].append(images_hwc)
+                    append_replay_frame(i)
                 if obs_batch[i] is not None:
                     per_env_obs[i] = obs_batch[i]
                 env_step_count[i] += 1
@@ -318,8 +358,8 @@ async def run_parallel_task(
                     client.clear_chunk(i)
                     new_state = finish_episode(i, True)
                     if new_state is not None:
-                        per_env_obs[i] = await asyncio.to_thread(
-                            vec_env.set_init_state_single, i, new_state
+                        per_env_obs[i] = await _call_vec_env(
+                            vec_env, "set_init_state_single", i, new_state
                         )
                         gripper_states[i].reset_from_obs(per_env_obs[i])
 
@@ -369,13 +409,24 @@ async def run_parallel_task(
                 obs=per_env_obs[i],
                 task_description=task_description,
                 embodiment_type=embodiment_type,
+                image_resolution=model_resolution,
             )
             raw_obs_list.append(raw_obs)
             current_steps_list.append(env_action_step[i])
 
+        inference_started = time.perf_counter()
         await client.infer_batch(recompute_envs, raw_obs_list, current_steps_list)
+        inference_ms = (time.perf_counter() - inference_started) * 1000.0
+        logger.info(
+            "Policy round-trip: %.1f ms (%.2f Hz effective) for %d env(s)",
+            inference_ms,
+            1000.0 / inference_ms,
+            len(recompute_envs),
+        )
         for i in recompute_envs:
             env_infer_calls[i] += 1
+            env_last_inference_ms[i] = inference_ms
+            env_inference_ms[i].append(inference_ms)
 
         # After recompute, step all recompute envs once (consume first action
         # from the fresh chunk) + dummy envs.
@@ -411,16 +462,17 @@ async def run_parallel_task(
             await asyncio.sleep(0)
             continue
 
-        obs_batch, _, _, infos = await asyncio.to_thread(
-            vec_env.step_selective, active_mask, actions
+        obs_batch, _, _, infos = await _call_vec_env(
+            vec_env, "step_selective", active_mask, actions
         )
+        if live_viewer is not None and obs_batch[0] is not None:
+            live_viewer.show(obs_batch[0], task_description, env_step_count[0] + 1)
 
         for i in range(num_parallel):
             if not active_mask[i]:
                 continue
             if save_videos and env_step_count[i] >= num_steps_wait:
-                images_hwc = extract_libero_images(per_env_obs[i])
-                env_replay[i].append(images_hwc)
+                append_replay_frame(i)
             if obs_batch[i] is not None:
                 per_env_obs[i] = obs_batch[i]
             env_step_count[i] += 1
@@ -432,14 +484,23 @@ async def run_parallel_task(
                 client.clear_chunk(i)
                 new_state = finish_episode(i, True)
                 if new_state is not None:
-                    per_env_obs[i] = await asyncio.to_thread(
-                        vec_env.set_init_state_single, i, new_state
+                    per_env_obs[i] = await _call_vec_env(
+                        vec_env, "set_init_state_single", i, new_state
                     )
                     gripper_states[i].reset_from_obs(per_env_obs[i])
 
     global_progress.close()
 
     successes = sum(1 for v in trial_successes.values() if v)
+    all_inference_ms = [
+        latency
+        for trial_latencies in trial_inference_ms.values()
+        for latency in trial_latencies
+    ]
+    total_inference_ms = sum(all_inference_ms)
+    mean_inference_ms = (
+        total_inference_ms / len(all_inference_ms) if all_inference_ms else None
+    )
     task_result = {
         "task_id": task_id,
         "task_description": task_description,
@@ -447,6 +508,11 @@ async def run_parallel_task(
         "total_episodes": num_trials,
         "success_rate": successes / num_trials if num_trials > 0 else 0.0,
         "infer_calls": sum(trial_infer_calls.values()),
+        "total_policy_round_trip_ms": total_inference_ms,
+        "mean_policy_round_trip_ms": mean_inference_ms,
+        "effective_policy_hz": (
+            1000.0 / mean_inference_ms if mean_inference_ms is not None else None
+        ),
     }
 
     if save_videos:
@@ -459,7 +525,8 @@ async def run_parallel_task(
                     tid,
                     success,
                     images,
-                    fps=20,
+                    fps=video_fps,
+                    source_fps=LIBERO_CONTROL_FPS,
                 )
 
     return task_result
@@ -487,11 +554,16 @@ async def evaluate(args, cfg, embodiment_type: str | None) -> dict[str, Any]:
         "num_trials_per_task": args.num_trials_per_task,
         "num_parallel": args.num_parallel,
         "num_steps_wait": args.num_steps_wait,
+        "model_resolution": args.model_resolution or args.env_resolution,
+        "recording_resolution_per_camera": args.env_resolution,
+        "control_fps": LIBERO_CONTROL_FPS,
+        "video_fps": args.video_fps,
         "embodiment_type": embodiment_type,
         "tasks": [],
         "total_episodes": 0,
         "total_successes": 0,
         "total_infer_calls": 0,
+        "total_policy_round_trip_ms": 0.0,
         "started_at": time.strftime("%Y-%m-%d %H:%M:%S"),
     }
 
@@ -507,7 +579,7 @@ async def evaluate(args, cfg, embodiment_type: str | None) -> dict[str, Any]:
 
         for task_id in tqdm(task_ids, desc="Tasks"):
             task = task_suite.get_task(task_id)
-            initial_states = task_suite.get_task_init_states(task_id)
+            initial_states = load_libero_init_states(task_suite, task_id)
             task_description = task.language
             if len(initial_states) < args.num_trials_per_task:
                 logger.warning(
@@ -520,13 +592,25 @@ async def evaluate(args, cfg, embodiment_type: str | None) -> dict[str, Any]:
             env_fn = _make_env_fn(task, args.env_resolution, args.seed)
             dummy_fn = _make_dummy_env_fn(task, args.env_resolution, args.seed)
 
-            vec_env = await asyncio.to_thread(
-                LiberoAsyncVectorEnv,
-                env_fns=[env_fn] * args.num_parallel,
-                dummy_env_fn=dummy_fn,
-            )
+            if sys.platform == "darwin" and args.num_parallel == 1:
+                vec_env = LiberoAsyncVectorEnv(
+                    env_fns=[env_fn],
+                    dummy_env_fn=dummy_fn,
+                )
+            else:
+                vec_env = await asyncio.to_thread(
+                    LiberoAsyncVectorEnv,
+                    env_fns=[env_fn] * args.num_parallel,
+                    dummy_env_fn=dummy_fn,
+                )
 
+            live_viewer = None
             try:
+                live_viewer = (
+                    LiberoLiveViewer(args.live_view_fps, args.model_resolution)
+                    if args.live_view
+                    else None
+                )
                 task_result = await run_parallel_task(
                     task_id=task_id,
                     task_description=task_description,
@@ -540,14 +624,22 @@ async def evaluate(args, cfg, embodiment_type: str | None) -> dict[str, Any]:
                     embodiment_type=embodiment_type,
                     save_videos=args.save_videos,
                     output_dir=args.output_dir,
+                    live_viewer=live_viewer,
+                    model_resolution=args.model_resolution,
+                    video_fps=args.video_fps,
                 )
             finally:
-                await asyncio.to_thread(vec_env.close)
+                if live_viewer is not None:
+                    live_viewer.close()
+                await _call_vec_env(vec_env, "close")
 
             summary["tasks"].append(task_result)
             summary["total_successes"] += task_result["successes"]
             summary["total_episodes"] += task_result["total_episodes"]
             summary["total_infer_calls"] += task_result["infer_calls"]
+            summary["total_policy_round_trip_ms"] += task_result[
+                "total_policy_round_trip_ms"
+            ]
             logger.info(
                 "Task %s success rate: %.3f (%d/%d)",
                 task_id,
@@ -558,6 +650,16 @@ async def evaluate(args, cfg, embodiment_type: str | None) -> dict[str, Any]:
 
     summary["success_rate"] = (
         summary["total_successes"] / summary["total_episodes"] if summary["total_episodes"] else 0.0
+    )
+    summary["mean_policy_round_trip_ms"] = (
+        summary["total_policy_round_trip_ms"] / summary["total_infer_calls"]
+        if summary["total_infer_calls"]
+        else None
+    )
+    summary["effective_policy_hz"] = (
+        1000.0 / summary["mean_policy_round_trip_ms"]
+        if summary["mean_policy_round_trip_ms"] is not None
+        else None
     )
     summary["finished_at"] = time.strftime("%Y-%m-%d %H:%M:%S")
     return summary
@@ -579,9 +681,40 @@ def parse_args():
     parser.add_argument("--timeout_s", type=float, default=300.0)
     parser.add_argument("--output_dir", type=Path, default=Path("outputs/libero_parallel_eval"))
     parser.add_argument("--save_videos", action="store_true")
-    parser.add_argument("--env_resolution", type=int, default=DEFAULT_ENV_RESOLUTION)
+    parser.add_argument(
+        "--live_view",
+        action="store_true",
+        help="Show the agent and wrist MuJoCo camera streams while the policy runs",
+    )
+    parser.add_argument("--live_view_fps", type=float, default=20.0)
+    parser.add_argument(
+        "--env_resolution",
+        type=int,
+        default=DEFAULT_ENV_RESOLUTION,
+        help="MuJoCo render resolution per camera (also the recording resolution)",
+    )
+    parser.add_argument(
+        "--model_resolution",
+        type=int,
+        default=None,
+        help="Resize each rendered camera to this square resolution before policy inference",
+    )
+    parser.add_argument(
+        "--video_fps",
+        type=float,
+        default=LIBERO_CONTROL_FPS,
+        help="Encoded FPS; rates above 20 duplicate captured control frames to preserve duration",
+    )
     parser.add_argument("--log_level", default="INFO")
     args, remaining = parser.parse_known_args()
+    if args.env_resolution <= 0:
+        parser.error("--env_resolution must be positive")
+    if args.model_resolution is not None and args.model_resolution <= 0:
+        parser.error("--model_resolution must be positive")
+    if args.video_fps <= 0:
+        parser.error("--video_fps must be positive")
+    if args.live_view_fps <= 0:
+        parser.error("--live_view_fps must be positive")
     return args, [item for item in remaining if "=" in item]
 
 

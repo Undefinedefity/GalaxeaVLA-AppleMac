@@ -3,6 +3,7 @@
 # Copyright 2024 Big Vision Authors.
 # Portions are adapted from OpenPI's Big Vision-based Gemma implementation.
 # See THIRD_PARTY_NOTICES.md for the upstream Apache-2.0 notice.
+# Modified in GalaxeaVLA-AppleMac for Apple Silicon LIBERO evaluation.
 
 import math
 from typing import Tuple
@@ -41,6 +42,10 @@ class SinusoidalPosEmbPi0(nn.Module):
 
 def get_safe_dtype(target_dtype, device_type):
     """Get a safe dtype for the given device type."""
+    if device_type == "mps" and target_dtype == torch.float64:
+        # Metal doesn't expose float64 tensors. The result of the sinusoidal
+        # embedding is cast back to the caller dtype immediately afterwards.
+        return torch.float32
     if device_type == "cpu":
         if target_dtype == torch.bfloat16:
             return torch.float32

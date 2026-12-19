@@ -1,3 +1,4 @@
+# Modified in GalaxeaVLA-AppleMac for Apple Silicon LIBERO evaluation.
 import re
 from typing import Any, Dict, List, Optional
 
@@ -191,6 +192,22 @@ def collate_fn_pad_sequences(batch, padding_input_id: int = 0):
     batch_collated["sample_meta"] = [
         {key: item.get(key) for key in sample_meta_keys if key in item} for item in batch
     ]
+
+    # Text length varies across requests in a dynamic inference batch. Remove
+    # those fields before default_collate and pad them independently.
+    if {"input_ids", "labels", "attention_mask"} <= set(batch[0]):
+        input_ids = [item.pop("input_ids") for item in batch]
+        labels = [item.pop("labels") for item in batch]
+        attention_masks = [item.pop("attention_mask") for item in batch]
+        batch_collated["input_ids"] = pad_sequence(
+            input_ids, batch_first=True, padding_value=padding_input_id
+        )
+        batch_collated["labels"] = pad_sequence(
+            labels, batch_first=True, padding_value=-100
+        )
+        batch_collated["attention_mask"] = pad_sequence(
+            attention_masks, batch_first=True, padding_value=0
+        )
 
     try:
         batch_collated.update(default_collate(batch))

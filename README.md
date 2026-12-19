@@ -7,6 +7,9 @@
 
 [English](README.md) | [Chinese](README_zh.md)
 
+> **Apple Silicon fork** · This fork modifies [GalaxeaVLA](https://github.com/OpenGalaxea/GalaxeaVLA/tree/89f2322b4ad016e192437adc1a2c253b05bab246) for local G0.5 inference with PyTorch MPS and LIBERO simulation.
+> Start with the [macOS setup and evaluation guide](experiments/libero/README.md#apple-silicon-local-closed-loop) or [中文复现步骤](experiments/libero/README_zh.md#apple-silicon-本地闭环). G0.5 is licensed under the [G0.5 Community License](LICENSE-G0.5).
+
 <div align="left">
   <img src="assets/r1_mascot.jpeg" alt="mascot" style="height: 160px; margin-right: 0px;">
   <img src="assets/g05_logo.png" alt="logo" style="height: 160px;">
@@ -131,8 +134,8 @@ Tested environment:
 - `ffmpeg` for video-backed datasets and evaluation
 
 ```bash
-git clone https://github.com/OpenGalaxea/GalaxeaVLA
-cd GalaxeaVLA
+git clone https://github.com/Undefinedefity/GalaxeaVLA-AppleMac.git
+cd GalaxeaVLA-AppleMac
 
 # Runtime environment
 uv sync --index-strategy unsafe-best-match
@@ -322,6 +325,20 @@ Training does **not** need the LIBERO simulator (that is only for evaluation rol
 LIBERO evaluation also uses a server/client setup. Install the LIBERO simulator first — see
 [experiments/libero/README.md](experiments/libero/README.md#prerequisites). This command starts a batched policy server in the background, launches one parallel client for each LIBERO suite, then stops the server after evaluation.
 
+On Apple Silicon, use the dedicated local MPS path instead. It installs pinned
+LIBERO `8f1084e`, performs a model-free offscreen-rendering smoke, and defaults to
+one complete `libero_goal` task-0 episode at 256x256:
+
+```bash
+bash scripts/setup_macos_libero.sh
+# Download the official files printed by setup, then rerun setup.
+LIBERO_CONFIG_PATH=$(pwd)/experiments/libero \
+    .venv/bin/python experiments/libero/smoke_libero_macos.py
+bash scripts/run/eval_libero_macos.sh
+```
+
+For the Linux batch evaluation, run
+
 ```bash
 bash scripts/run/eval_libero.sh checkpoints/g05-libero/model.pt \
     --num_trials 50 \
@@ -447,7 +464,7 @@ python tools/resolve_config.py r1pro --key data.embodiment_datasets.galaxea_r1pr
 python -c "import torch, g05; print(torch.__version__); print(g05.__file__)"
 ```
 
-Tests are split by their runtime requirements. Synthetic/unit tests can run without real robot data, while serving, pretrained-policy, and dataset tests need CUDA, downloaded checkpoints, or local LeRobot datasets. LIBERO batch evaluation additionally assumes Linux `ss` is available because [scripts/run/eval_libero.sh](scripts/run/eval_libero.sh) uses it to wait for the policy-server port.
+Tests are split by their runtime requirements. Synthetic/unit tests can run without real robot data, while serving, pretrained-policy, and dataset tests need CUDA, downloaded checkpoints, or local LeRobot datasets. The Linux batch runner uses `ss`; the dedicated macOS runner uses a Python socket probe and requires no Linux networking utility.
 
 ## Acknowledgements
 

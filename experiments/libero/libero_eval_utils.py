@@ -1,17 +1,22 @@
+# Modified in GalaxeaVLA-AppleMac for Apple Silicon LIBERO evaluation.
 from __future__ import annotations
 
 import importlib.util
 import math
 import os
 import pathlib
+import sys
 from pathlib import Path
+from typing import Any
 
 import imageio
 import numpy as np
+import torch
 import yaml
 
 LIBERO_DUMMY_ACTION = [0.0] * 6 + [-1.0]
 LIBERO_ENV_RESOLUTION = 256
+LIBERO_CONTROL_FPS = 20.0
 LIBERO_GRIPPER_HOLD_SENTINEL = -100.0
 LIBERO_GRIPPER_HOLD_ATOL = 1e-4
 LIBERO_GRIPPER_OPEN_COMMAND = -1.0
@@ -21,6 +26,16 @@ LIBERO_GRIPPER_OPEN_QPOS_THRESHOLD = 0.015
 
 def _find_libero_source_root() -> Path:
     spec = importlib.util.find_spec("libero")
+    if spec is None:
+        # Pinned LIBERO uses a PEP 420 top-level namespace while its setup.py
+        # still calls find_packages(). With current setuptools the editable
+        # distribution is installed but has an empty module mapping. Keep the
+        # upstream checkout pristine and expose that trusted local source root.
+        local_checkout = Path(__file__).resolve().parents[2] / "third_party/LIBERO"
+        if (local_checkout / "libero/libero/__init__.py").is_file():
+            sys.path.insert(0, str(local_checkout))
+            importlib.invalidate_caches()
+            spec = importlib.util.find_spec("libero")
     if spec is None or not spec.submodule_search_locations:
         raise ModuleNotFoundError(
             "LIBERO package is not installed. Install it before running LIBERO eval."
@@ -29,6 +44,7 @@ def _find_libero_source_root() -> Path:
 
 
 def ensure_libero_import() -> Path:
+    _find_libero_source_root()
     ensure_libero_config()
     from libero import libero as libero_pkg
 
@@ -55,6 +71,32 @@ def ensure_libero_config() -> Path:
     with config_file.open("w", encoding="utf-8") as f:
         yaml.safe_dump(default_path_dict, f, sort_keys=False)
     return config_file
+
+
+def load_libero_init_states(task_suite, task_id: int):
+    """Load one task's trusted local ``.pruned_init`` with PyTorch 2.6+.
+
+    LIBERO's pinned upstream revision calls ``torch.load`` without an explicit
+    ``weights_only`` value. PyTorch 2.6 changed that default to True, but these
+    official init-state files contain NumPy objects and require the legacy loader.
+    The resolved file is constrained to LIBERO's configured init-state directory
+    before opting out of weights-only loading.
+    """
+    ensure_libero_config()
+    from libero.libero import get_libero_path
+
+    task = task_suite.get_task(task_id)
+    init_root = Path(get_libero_path("init_states")).resolve(strict=True)
+    init_path = (init_root / task.problem_folder / task.init_states_file).resolve(strict=True)
+    try:
+        init_path.relative_to(init_root)
+    except ValueError as exc:
+        raise ValueError(
+            f"Refusing to load LIBERO init state outside {init_root}: {init_path}"
+        ) from exc
+    if init_path.suffix != ".pruned_init":
+        raise ValueError(f"Unexpected LIBERO init-state extension: {init_path}")
+    return torch.load(init_path, map_location="cpu", weights_only=False)
 
 
 def get_libero_env(task, resolution: int, seed: int | None):
@@ -109,8 +151,121 @@ def extract_libero_images(obs: dict) -> dict[str, np.ndarray]:
     }
 
 
+def compose_libero_live_frame(
+    obs: dict,
+    task_description: str,
+    step: int,
+    image_resolution: int | None = None,
+) -> np.ndarray:
+    """Build the annotated RGB frame shown by the optional live viewer."""
+    import cv2
+
+    images = extract_libero_images(obs)
+    images = {
+        key: _resize_image_for_model(image, image_resolution)
+        for key, image in images.items()
+    }
+    canvas = np.concatenate((images["image"], images["wrist_image"]), axis=1)
+    height, width = canvas.shape[:2]
+    scale = max(1, min(2, 1024 // width))
+    if scale > 1:
+        canvas = cv2.resize(
+            canvas,
+            (width * scale, height * scale),
+            interpolation=cv2.INTER_NEAREST,
+        )
+    header_height = 58
+    header = np.zeros((header_height, canvas.shape[1], 3), dtype=np.uint8)
+    cv2.putText(
+        header,
+        f"G0.5 + LIBERO | step {step} | q/esc: hide viewer",
+        (14, 22),
+        cv2.FONT_HERSHEY_SIMPLEX,
+        0.55,
+        (255, 255, 255),
+        1,
+        cv2.LINE_AA,
+    )
+    cv2.putText(
+        header,
+        f"agentview          wrist camera | {task_description[:70]}",
+        (14, 46),
+        cv2.FONT_HERSHEY_SIMPLEX,
+        0.48,
+        (170, 220, 255),
+        1,
+        cv2.LINE_AA,
+    )
+    return np.ascontiguousarray(np.concatenate((header, canvas), axis=0))
+
+
+class LiberoLiveViewer:
+    """macOS-friendly live window for the exact two camera inputs sent to G0.5."""
+
+    def __init__(self, fps: float = 20.0, image_resolution: int | None = None):
+        if fps <= 0:
+            raise ValueError(f"live-view fps must be positive, got {fps}")
+        import cv2
+
+        self.cv2 = cv2
+        self.delay_ms = max(1, round(1000.0 / fps))
+        self.image_resolution = image_resolution
+        self.window_name = "G0.5 + LIBERO live (agentview | wrist)"
+        self.visible = True
+
+    def show(self, obs: dict, task_description: str, step: int) -> None:
+        if not self.visible:
+            return
+        frame_rgb = compose_libero_live_frame(
+            obs,
+            task_description,
+            step,
+            image_resolution=self.image_resolution,
+        )
+        frame_bgr = np.ascontiguousarray(frame_rgb[..., ::-1])
+        try:
+            self.cv2.imshow(self.window_name, frame_bgr)
+            key = self.cv2.waitKey(self.delay_ms) & 0xFF
+        except self.cv2.error as exc:
+            raise RuntimeError(
+                "Unable to open the LIBERO live-view window. Run from a logged-in macOS "
+                "desktop session, or omit --live_view for offscreen evaluation."
+            ) from exc
+        if key in (ord("q"), 27):
+            self.close()
+
+    def close(self) -> None:
+        if not self.visible:
+            return
+        self.visible = False
+        try:
+            self.cv2.destroyWindow(self.window_name)
+            self.cv2.waitKey(1)
+        except self.cv2.error:
+            pass
+
+
 def _to_chw_uint8(image_hwc: np.ndarray) -> np.ndarray:
     return np.ascontiguousarray(np.transpose(image_hwc, (2, 0, 1)))
+
+
+def _resize_image_for_model(image_hwc: np.ndarray, resolution: int | None) -> np.ndarray:
+    if resolution is None:
+        return image_hwc
+    if resolution <= 0:
+        raise ValueError(f"model image resolution must be positive, got {resolution}")
+    if image_hwc.shape[:2] == (resolution, resolution):
+        return image_hwc
+
+    import cv2
+
+    return np.ascontiguousarray(
+        cv2.resize(
+            image_hwc,
+            (resolution, resolution),
+            interpolation=cv2.INTER_AREA,
+        )
+    )
 
 
 def build_libero_raw_obs(
@@ -118,8 +273,13 @@ def build_libero_raw_obs(
     task_description: str,
     shape_meta: dict | None = None,
     embodiment_type: str | None = None,
+    image_resolution: int | None = None,
 ) -> tuple[dict, dict[str, np.ndarray]]:
     images_hwc = extract_libero_images(obs)
+    model_images_hwc = {
+        key: _resize_image_for_model(image, image_resolution)
+        for key, image in images_hwc.items()
+    }
     ee_pose = np.concatenate(
         (
             np.asarray(obs["robot0_eef_pos"], dtype=np.float32),
@@ -137,8 +297,8 @@ def build_libero_raw_obs(
     }
 
     raw_obs["images"] = {
-        "image": _to_chw_uint8(images_hwc["image"]),
-        "wrist_image": _to_chw_uint8(images_hwc["wrist_image"]),
+        "image": _to_chw_uint8(model_images_hwc["image"]),
+        "wrist_image": _to_chw_uint8(model_images_hwc["wrist_image"]),
     }
 
     default_state = np.concatenate((ee_pose, gripper_qpos[:1])).astype(np.float32)
@@ -330,13 +490,106 @@ def single_action_to_libero_action(
     return np.concatenate([pose, [gripper_cmd]]).astype(np.float32).tolist()
 
 
+def resample_video_frame_indices(
+    num_source_frames: int,
+    source_fps: float,
+    target_fps: float,
+) -> list[int]:
+    """Map an output timeline to captured control frames without changing duration."""
+    if num_source_frames < 0:
+        raise ValueError(f"num_source_frames must be non-negative, got {num_source_frames}")
+    if source_fps <= 0 or target_fps <= 0:
+        raise ValueError(f"video fps values must be positive, got {source_fps}, {target_fps}")
+    if num_source_frames == 0:
+        return []
+
+    output_frames = max(1, int(round(num_source_frames * target_fps / source_fps)))
+    return [
+        min(num_source_frames - 1, int(output_idx * source_fps / target_fps))
+        for output_idx in range(output_frames)
+    ]
+
+
+def compose_libero_video_frame(
+    frame: dict[str, Any],
+    task_description: str,
+    *,
+    source_fps: float,
+    target_fps: float,
+) -> np.ndarray:
+    """Compose two RGB cameras and burn policy/control telemetry into the pixels."""
+    import cv2
+
+    ordered = [frame[key] for key in ("image", "wrist_image") if key in frame]
+    if not ordered:
+        raise ValueError("Replay frame contains no LIBERO camera images")
+    canvas = np.ascontiguousarray(
+        np.concatenate(ordered, axis=1) if len(ordered) > 1 else ordered[0]
+    )
+
+    telemetry = frame.get("telemetry", {})
+    step = int(telemetry.get("step", 0))
+    inference_call = int(telemetry.get("inference_call", 0))
+    chunk_step = int(telemetry.get("action_chunk_step", 0))
+    chunk_size = int(telemetry.get("action_chunk_size", 0))
+    inference_ms = telemetry.get("inference_ms")
+    if inference_ms is None or not np.isfinite(float(inference_ms)) or float(inference_ms) <= 0:
+        policy_text = "policy round-trip: waiting"
+    else:
+        inference_ms = float(inference_ms)
+        policy_text = f"policy round-trip: {inference_ms:.0f} ms | {1000.0 / inference_ms:.2f} Hz"
+
+    height, width = canvas.shape[:2]
+    band_height = min(height, max(52, int(round(height * 0.12))))
+    overlay = canvas.copy()
+    cv2.rectangle(overlay, (0, 0), (width, band_height), (0, 0, 0), -1)
+    cv2.addWeighted(overlay, 0.68, canvas, 0.32, 0.0, canvas)
+
+    font_scale = max(0.4, min(0.72, width / 2000.0))
+    thickness = 1 if height < 600 else 2
+    line_1 = (
+        f"G0.5 + LIBERO | step {step} | inference #{inference_call} | "
+        f"action chunk {chunk_step}/{chunk_size}"
+    )
+    line_2 = (
+        f"{policy_text} | control {source_fps:g} Hz | export {target_fps:g} FPS | "
+        f"{task_description}"
+    )
+    max_chars = max(24, int(width / max(7.5, 13.0 * font_scale)))
+    line_2 = line_2[:max_chars]
+    first_y = max(18, int(round(band_height * 0.38)))
+    second_y = max(first_y + 18, int(round(band_height * 0.78)))
+    cv2.putText(
+        canvas,
+        line_1,
+        (12, first_y),
+        cv2.FONT_HERSHEY_SIMPLEX,
+        font_scale,
+        (255, 255, 255),
+        thickness,
+        cv2.LINE_AA,
+    )
+    cv2.putText(
+        canvas,
+        line_2,
+        (12, second_y),
+        cv2.FONT_HERSHEY_SIMPLEX,
+        font_scale,
+        (170, 225, 255),
+        thickness,
+        cv2.LINE_AA,
+    )
+    return canvas
+
+
 def save_rollout_video(
     output_dir: Path,
     task_description: str,
     episode_idx: int,
     success: bool,
-    replay_images: list[dict[str, np.ndarray]],
-    fps: int = 10,
+    replay_images: list[dict[str, Any]],
+    fps: float = LIBERO_CONTROL_FPS,
+    source_fps: float = LIBERO_CONTROL_FPS,
 ) -> Path | None:
     if not replay_images:
         return None
@@ -346,11 +599,24 @@ def save_rollout_video(
     suffix = "success" if success else "failure"
     video_path = output_dir / f"rollout_{task_segment[:80]}_episode{episode_idx}_{suffix}.mp4"
 
-    with imageio.get_writer(video_path, fps=fps) as writer:
-        for frame in replay_images:
-            ordered = [frame[key] for key in ("image", "wrist_image") if key in frame]
-            if not ordered:
-                continue
-            writer.append_data(np.concatenate(ordered, axis=1) if len(ordered) > 1 else ordered[0])
+    frame_indices = resample_video_frame_indices(len(replay_images), source_fps, fps)
+    with imageio.get_writer(
+        video_path,
+        fps=fps,
+        codec="libx264",
+        quality=8,
+        pixelformat="yuv420p",
+        macro_block_size=2,
+        ffmpeg_params=["-movflags", "+faststart"],
+    ) as writer:
+        for frame_idx in frame_indices:
+            writer.append_data(
+                compose_libero_video_frame(
+                    replay_images[frame_idx],
+                    task_description,
+                    source_fps=source_fps,
+                    target_fps=fps,
+                )
+            )
 
     return video_path
