@@ -1,12 +1,16 @@
 # Galaxea G0.5 on Apple Silicon
 
-**English** · [简体中文](README_zh.md) · [Quick start](#quick-start) · [Results](#results) · [Mac implementation](#mac-implementation) · [Project page](https://opengalaxea.github.io/G05/)
+**English** · [简体中文](README_zh.md) · [Demo](#simulation-demo) · [Quick start](#quick-start) · [Results](#results) · [Mac implementation](#mac-implementation) · [Project page](https://opengalaxea.github.io/G05/)
 
 Run **G0.5 inference and closed-loop LIBERO simulation on one Mac**. This fork adapts [OpenGalaxea/GalaxeaVLA](https://github.com/OpenGalaxea/GalaxeaVLA/tree/89f2322b4ad016e192437adc1a2c253b05bab246) to PyTorch MPS. You can run the examples locally without CUDA, a remote policy server or a physical robot.
 
-![Scene and wrist views of three LIBERO-Goal rollouts. The robot opens a drawer, places a bowl on the stove and turns the stove knob.](assets/libero-macos.webp)
+## Simulation demo
 
-Each column shows the first episode of a separate task, with the scene camera above the wrist camera. Playback follows simulation time. Shorter episodes hold their final frame.
+**60 seconds · 1080p · Simplified Chinese subtitles** · Unmute for Mandarin narration.
+
+https://github.com/user-attachments/assets/2dd7dfd9-5163-4ea2-a550-a52deed351a2
+
+`00:06` Mac setup · `00:14` Policy inputs · `00:21` Drawer · `00:30` Bowl · `00:38` Stove · `00:44` Results
 
 ## Results
 
@@ -22,6 +26,10 @@ The [Mac runner](https://github.com/Undefinedefity/GalaxeaVLA-AppleMac/blob/e3ea
 | | **Overall** | **15/15** | **148** | **801.3 ms** |
 
 These results cover **three selected tasks**. Full-suite performance and real-time robot control remain untested.
+
+![Scene and wrist views of three LIBERO-Goal rollouts. The robot opens a drawer, places a bowl on the stove and turns the stove knob.](assets/libero-macos.webp)
+
+Each column shows the first episode of a separate task, with the scene camera above the wrist camera. Playback follows simulation time. Shorter episodes hold their final frame.
 
 **Why does playback look faster?** Each call supplies up to 10 actions, covering 0.5 seconds at 20 simulation steps per second. A call took 0.801 seconds on average, including the first inference for each task and local WebSocket traffic. The simulator waits for the policy, and playback skips that wait.
 
